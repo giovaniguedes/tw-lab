@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TW Lab — Painel de Construção Inteligente
 // @namespace    https://github.com/giovaniguedes/tw-lab
-// @version      1.0.2
+// @version      1.0.3
 // @downloadURL  https://raw.githubusercontent.com/giovaniguedes/tw-lab/main/scripts/painel-construcao.user.js
 // @updateURL    https://raw.githubusercontent.com/giovaniguedes/tw-lab/main/scripts/painel-construcao.user.js
 // @description  Painel interativo de construção: custos, tempo até poder pagar, sugestão da próxima obra, guardiões de fazenda/armazém e modo automático seguro. Feito no tw-lab.
@@ -415,7 +415,7 @@
     function ligarAuto() {
         estado.auto = true; salvar();
         const btn = document.getElementById('twlab-auto');
-        if (btn) { btn.textContent = 'Automático: LIGADO'; btn.style.background = COR.verde; }
+        if (btn) { btn.textContent = 'Auto: LIGADO'; btn.style.background = COR.verde; }
         log('Modo automático ligado — seguindo a ordem de prioridade.', COR.verde);
         cicloAuto();
     }
@@ -423,7 +423,7 @@
         estado.auto = false; salvar();
         if (timerAuto) { clearTimeout(timerAuto); timerAuto = null; }
         const btn = document.getElementById('twlab-auto');
-        if (btn) { btn.textContent = 'Automático: desligado'; btn.style.background = COR.card; }
+        if (btn) { btn.textContent = 'Auto: desligado'; btn.style.background = COR.card; }
         if (motivo) log('Automático desligado: ' + motivo, COR.amarelo);
     }
 
@@ -456,7 +456,7 @@
                     <select id="twlab-estrategia" style="flex:1;background:${COR.bg};border:1px solid ${COR.linha};color:${COR.texto};border-radius:6px;padding:6px;font-size:11px;">
                         ${Object.entries(ESTRATEGIAS).map(([k, e]) => `<option value="${k}" ${k === estado.estrategia ? 'selected' : ''}>${e.nome}</option>`).join('')}
                     </select>
-                    <button id="twlab-auto" style="border:1px solid ${COR.linha};border-radius:6px;padding:6px 10px;cursor:pointer;font-size:11px;font-weight:bold;background:${estado.auto ? COR.verde : COR.card};color:${estado.auto ? '#000' : COR.texto};">Automático: ${estado.auto ? 'LIGADO' : 'desligado'}</button>
+                    <button id="twlab-auto" style="border:1px solid ${COR.linha};border-radius:6px;padding:6px 10px;cursor:pointer;font-size:11px;font-weight:bold;background:${estado.auto ? COR.verde : COR.card};color:${estado.auto ? '#000' : COR.texto};">Auto: ${estado.auto ? 'LIGADO' : 'desligado'}</button>
                 </div>
                 <div style="display:flex;gap:6px;align-items:center;font-size:11px;color:${COR.dim};">
                     <span>Verificar a cada</span>
@@ -476,6 +476,8 @@
             const st = document.createElement('style');
             st.id = 'twlab-scrollbar-style';
             st.textContent = `
+                #twlab-painel { overflow-x: hidden; }
+                #twlab-painel * { box-sizing: border-box; }
                 #twlab-painel, #twlab-log { scrollbar-width: thin; scrollbar-color: ${COR.acento} ${COR.bg}; }
                 #twlab-painel::-webkit-scrollbar, #twlab-log::-webkit-scrollbar { width: 6px; height: 6px; }
                 #twlab-painel::-webkit-scrollbar-track, #twlab-log::-webkit-scrollbar-track { background: ${COR.bg}; border-radius: 3px; }
