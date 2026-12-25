@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TW Lab — Painel de Construção Inteligente
 // @namespace    https://github.com/giovaniguedes/tw-lab
-// @version      1.2.0
+// @version      1.3.0
 // @downloadURL  https://raw.githubusercontent.com/giovaniguedes/tw-lab/main/scripts/painel-construcao.user.js
 // @updateURL    https://raw.githubusercontent.com/giovaniguedes/tw-lab/main/scripts/painel-construcao.user.js
 // @description  Painel interativo de construção: custos, tempo até poder pagar, sugestão da próxima obra, guardiões de fazenda/armazém e modo automático seguro. Feito no tw-lab.
@@ -65,7 +65,7 @@
     // ESTADO (por mundo/servidor)
     // ============================================================
     const MUNDO = location.host.split('.')[0];
-    const VERSAO = '1.2.0'; // manter igual ao @version do cabeçalho
+    const VERSAO = '1.3.0'; // manter igual ao @version do cabeçalho
     const STORAGE_KEY = 'twlab_builder_' + MUNDO;
     const SLOTS_FILA = 2; // fila padrão sem premium; o jogo recusa além disso e o painel trata o erro
 
@@ -364,6 +364,7 @@
     // ============================================================
     const COR = { bg: '#171310', card: '#211a15', linha: '#3a2f26', texto: '#e8ded2', dim: '#a2937f', acento: '#e67e22', verde: '#4caf6d', vermelho: '#e05b4b', amarelo: '#d9a441' };
     let painel = null, dados = null, aldeias = [], timerAuto = null, construindoAgora = false;
+    let esperaAlvo = null, vigiaTimer = null; // vigia de recursos (v1.3.0)
 
     function log(msg, cor) {
         const el = document.getElementById('twlab-log');
@@ -497,12 +498,15 @@
     // ============================================================
     function agendarAuto(sug, construiu) {
         if (!estado.auto) return;
+        esperaAlvo = null;
         let delay, modo;
         if (construiu) { delay = 6000; modo = 'conferir a fila'; }
         else if (dados && dados.orderCount >= SLOTS_FILA && dados.fimFila) {
             delay = dados.fimFila - Date.now() + 4000; modo = 'relógio da obra';
         } else if (sug && sug.esperar && isFinite(sug.segundos)) {
             delay = sug.segundos * 1000 + 5000; modo = 'relógio dos recursos';
+            const alvo = dados && dados.buildings[sug.id];
+            if (alvo) esperaAlvo = { id: sug.id, wood: alvo.wood, stone: alvo.stone, iron: alvo.iron };
         } else {
             delay = Math.max(15, estado.intervaloSeg) * 1000 * (0.7 + Math.random() * 0.6); modo = 'intervalo base';
         }
@@ -527,15 +531,33 @@
         } catch (e) { log('Erro no ciclo automático: ' + e.message, COR.vermelho); }
         agendarAuto(sug, construiu);
     }
+    // Vigia de recursos (v1.3.0): leitura LOCAL dos contadores do topo da
+    // página a cada 20s, sem chamar o servidor. Se o custo da obra em espera
+    // completar antes do despertador (ex.: coleta que voltou), acorda o ciclo.
+    function vigiaRecursosTick() {
+        if (!estado.auto || !esperaAlvo) return;
+        if (String(aldeiaAtualId()) !== String(estado.aldeiaId)) return; // contadores são da aldeia aberta na tela
+        const rec = recursosAtuais();
+        if (rec.wood >= esperaAlvo.wood && rec.stone >= esperaAlvo.stone && rec.iron >= esperaAlvo.iron) {
+            log('Recursos completaram antes do previsto — verificando agora.', COR.verde);
+            esperaAlvo = null;
+            if (timerAuto) { clearTimeout(timerAuto); timerAuto = null; }
+            cicloAuto();
+        }
+    }
+    function iniciarVigia() { if (!vigiaTimer) vigiaTimer = setInterval(vigiaRecursosTick, 20000); }
+    function pararVigia() { if (vigiaTimer) { clearInterval(vigiaTimer); vigiaTimer = null; } esperaAlvo = null; }
     function ligarAuto() {
         estado.auto = true; salvar();
         const btn = document.getElementById('twlab-auto');
         if (btn) { btn.textContent = 'Auto: LIGADO'; btn.style.background = COR.verde; }
         log('Modo automático ligado — seguindo a ordem de prioridade.', COR.verde);
+        iniciarVigia();
         cicloAuto();
     }
     function desligarAuto(motivo) {
         estado.auto = false; salvar();
+        pararVigia();
         if (timerAuto) { clearTimeout(timerAuto); timerAuto = null; }
         const btn = document.getElementById('twlab-auto');
         if (btn) { btn.textContent = 'Auto: desligado'; btn.style.background = COR.card; }
