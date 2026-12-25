@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TW Lab — Painel de Construção Inteligente
 // @namespace    https://github.com/giovaniguedes/tw-lab
-// @version      1.0.3
+// @version      1.0.4
 // @downloadURL  https://raw.githubusercontent.com/giovaniguedes/tw-lab/main/scripts/painel-construcao.user.js
 // @updateURL    https://raw.githubusercontent.com/giovaniguedes/tw-lab/main/scripts/painel-construcao.user.js
 // @description  Painel interativo de construção: custos, tempo até poder pagar, sugestão da próxima obra, guardiões de fazenda/armazém e modo automático seguro. Feito no tw-lab.
@@ -65,6 +65,7 @@
     // ESTADO (por mundo/servidor)
     // ============================================================
     const MUNDO = location.host.split('.')[0];
+    const VERSAO = '1.0.4'; // manter igual ao @version do cabeçalho
     const STORAGE_KEY = 'twlab_builder_' + MUNDO;
     const SLOTS_FILA = 2; // fila padrão sem premium; o jogo recusa além disso e o painel trata o erro
 
@@ -437,7 +438,7 @@
         painel.style.cssText = `position:fixed;top:90px;right:12px;width:330px;max-height:86vh;overflow-y:auto;background:${COR.bg};border:1px solid ${COR.acento};border-radius:12px;z-index:99999;color:${COR.texto};font-family:'Segoe UI',Arial,sans-serif;font-size:12px;box-shadow:0 8px 30px rgba(0,0,0,.5);`;
         painel.innerHTML = `
             <div id="twlab-header" style="background:${COR.card};padding:10px 12px;border-radius:11px 11px 0 0;display:flex;align-items:center;gap:8px;cursor:move;border-bottom:1px solid ${COR.linha};user-select:none;">
-                <span style="font-weight:bold;color:${COR.acento};font-size:13px;flex:1;">TW Lab — Construção</span>
+                <span style="font-weight:bold;color:${COR.acento};font-size:13px;flex:1;">TW Lab — Construção <span style="font-size:11px;">v${VERSAO}</span></span>
                 <span style="font-size:10px;color:${COR.dim}">${MUNDO}</span>
                 <button id="twlab-min" style="background:${COR.bg};border:1px solid ${COR.linha};color:${COR.texto};width:24px;height:24px;border-radius:6px;cursor:pointer;">${estado.minimizado ? '+' : '−'}</button>
             </div>
