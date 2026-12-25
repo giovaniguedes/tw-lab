@@ -1,7 +1,9 @@
 // ==UserScript==
 // @name         TW Lab — Painel de Construção Inteligente
 // @namespace    https://github.com/giovaniguedes/tw-lab
-// @version      1.0.1
+// @version      1.0.2
+// @downloadURL  https://raw.githubusercontent.com/giovaniguedes/tw-lab/main/scripts/painel-construcao.user.js
+// @updateURL    https://raw.githubusercontent.com/giovaniguedes/tw-lab/main/scripts/painel-construcao.user.js
 // @description  Painel interativo de construção: custos, tempo até poder pagar, sugestão da próxima obra, guardiões de fazenda/armazém e modo automático seguro. Feito no tw-lab.
 // @match        https://*.tribalwars.com.br/game.php*
 // @grant        none
