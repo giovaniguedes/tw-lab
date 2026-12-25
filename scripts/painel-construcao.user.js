@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TW Lab — Painel de Construção Inteligente
 // @namespace    https://github.com/giovaniguedes/tw-lab
-// @version      1.1.0
+// @version      1.2.0
 // @downloadURL  https://raw.githubusercontent.com/giovaniguedes/tw-lab/main/scripts/painel-construcao.user.js
 // @updateURL    https://raw.githubusercontent.com/giovaniguedes/tw-lab/main/scripts/painel-construcao.user.js
 // @description  Painel interativo de construção: custos, tempo até poder pagar, sugestão da próxima obra, guardiões de fazenda/armazém e modo automático seguro. Feito no tw-lab.
@@ -65,7 +65,7 @@
     // ESTADO (por mundo/servidor)
     // ============================================================
     const MUNDO = location.host.split('.')[0];
-    const VERSAO = '1.1.0'; // manter igual ao @version do cabeçalho
+    const VERSAO = '1.2.0'; // manter igual ao @version do cabeçalho
     const STORAGE_KEY = 'twlab_builder_' + MUNDO;
     const SLOTS_FILA = 2; // fila padrão sem premium; o jogo recusa além disso e o painel trata o erro
 
@@ -249,6 +249,78 @@
         return { estado: 'pronto', nivel };
     }
 
+    // Pré-requisitos oficiais de construção (suporte InnoGames, art. 572 e ligados)
+    const REQUISITOS = {
+        barracks: { main: 3 },
+        smith: { main: 5, barracks: 1 },
+        stable: { main: 10, barracks: 5, smith: 5 },
+        garage: { main: 10, smith: 10 },
+        market: { main: 3, storage: 2 },
+        snob: { main: 20, smith: 20, market: 10 },
+        watchtower: { main: 5, farm: 5 },
+        church: { main: 5, farm: 5 },
+        wall: { barracks: 1 }
+    };
+
+    // O que falta de pré-requisito pra um edifício: [{id, precisa, atual, naFila}]
+    function faltantes(buildings, id) {
+        const req = REQUISITOS[id];
+        if (!req) return [];
+        const out = [];
+        for (const [rid, niv] of Object.entries(req)) {
+            const rb = buildings[rid];
+            const atual = rb ? (parseInt(rb.level) || 0) : 0;
+            if (atual < niv) out.push({ id: rid, precisa: niv, atual, naFila: !!(rb && rb.order != null) });
+        }
+        return out;
+    }
+
+    // Se 'id' está travado por pré-requisito, acha o edifício construível que destrava
+    // (seguindo a cadeia). Devolve {id, motivo} no formato da recomendação, ou null.
+    function resolverPreRequisito(buildings, rec, ehAtual, id, profundidade) {
+        if (profundidade > 4) return null;
+        for (const f of faltantes(buildings, id)) {
+            if (f.naFila) continue; // já está na fila, é questão de tempo
+            const fav = avaliar(buildings[f.id], rec, ehAtual);
+            if (fav.estado === 'pronto') {
+                return { id: f.id, motivo: `Pré-requisito: ${EDIFICIOS[id]} pede ${EDIFICIOS[f.id]} nv ${f.precisa} (atual ${f.atual}) — construindo ele primeiro` };
+            }
+            if (fav.estado === 'pre_requisito') {
+                const r = resolverPreRequisito(buildings, rec, ehAtual, f.id, profundidade + 1);
+                if (r) return r;
+            }
+        }
+        return null;
+    }
+
+    // Fator de crescimento do tempo de obra por nível — lido da config pública do
+    // próprio mundo (get_building_info); se a leitura falhar, usa 1.2 (padrão do jogo)
+    let FATORES_TEMPO = {};
+    async function carregarFatores() {
+        try {
+            const res = await fetch('/interface.php?func=get_building_info', { credentials: 'same-origin' });
+            if (!res.ok) return;
+            const doc = new DOMParser().parseFromString(await res.text(), 'text/xml');
+            doc.querySelectorAll('config > *').forEach(el => {
+                const f = el.querySelector('build_time_factor');
+                if (f) FATORES_TEMPO[el.tagName] = parseFloat(f.textContent) || 1.2;
+            });
+        } catch (e) { /* segue no padrão */ }
+    }
+
+    // Tempo total de obra do nível atual (contando o que está na fila) até o alvo
+    function tempoTotalAteAlvo(b) {
+        if (!b || !b.build_time) return null;
+        const alvo = estado.alvos[b.id] ?? 30;
+        const atual = (parseInt(b.level) || 0) + (b.order != null ? 1 : 0);
+        const n = alvo - atual;
+        if (n <= 0) return null;
+        const f = FATORES_TEMPO[b.id] || 1.2;
+        let soma = 0, t = b.build_time;
+        for (let i = 0; i < n; i++) { soma += t; t *= f; }
+        return soma;
+    }
+
     // Guardiões + prioridade: devolve a recomendação da próxima obra
     function recomendar(buildings, rec, ehAldeiaAtual) {
         // Guardião do armazém: recurso estourando = armazém primeiro
@@ -269,6 +341,10 @@
                     if (bFaz && bFaz.can_build && !bFaz.error && bFaz.order == null) return { id: 'farm', motivo: 'Guardião: a próxima obra estoura a população — fazenda primeiro' };
                 }
                 return { id, motivo: 'Próxima da sua ordem de prioridade que já dá pra construir' };
+            }
+            if (av.estado === 'pre_requisito') {
+                const r = resolverPreRequisito(buildings, rec, ehAldeiaAtual, id, 0);
+                if (r) return r;
             }
         }
         // nada pronto: mostra a espera mais curta entre os sem-recursos da ordem
@@ -361,6 +437,11 @@
             if (!b && !EDIFICIOS[id]) return;
             const av = avaliar(b, rec, ehAtual);
             if (av.estado === 'ausente') return; // mundo sem esse edifício: nem mostra
+            if (av.estado === 'pre_requisito') {
+                const f = faltantes(buildings, id);
+                if (f.length) av.detalhe = f.map(x => `${EDIFICIOS[x.id]} nv ${x.precisa} (atual ${x.atual}${x.naFila ? ', na fila' : ''})`).join(' · ');
+            }
+            const tempoTotal = tempoTotalAteAlvo(b);
             const nivel = av.nivel ?? (parseInt(b?.level) || 0);
             const custo = b ? [b.wood ? `Mad ${fmtNum(b.wood)}` : '', b.stone ? `Arg ${fmtNum(b.stone)}` : '', b.iron ? `Fer ${fmtNum(b.iron)}` : '', b.pop ? `Pop ${b.pop}` : '', b.build_time ? fmtDuracao(b.build_time) : ''].filter(Boolean).join(' · ') : '';
             const row = document.createElement('div');
@@ -374,6 +455,7 @@
                     ${av.estado === 'pronto' && orderCount < SLOTS_FILA ? `<button data-build="${id}" style="background:${COR.acento};color:#000;border:none;border-radius:5px;padding:3px 9px;font-weight:bold;cursor:pointer;font-size:11px;">Construir</button>` : ''}
                 </div>
                 <div style="font-size:10px;color:${COR.dim}">${custo}</div>
+                ${tempoTotal ? `<div style="font-size:10px;color:${COR.dim}">até o alvo ${estado.alvos[id] ?? 30}: ~${fmtDuracao(tempoTotal)} de obra</div>` : ''}
                 <div style="font-size:10px;">${seloEstado(av)}</div>`;
             lista.appendChild(row);
         });
@@ -580,6 +662,7 @@
             if (atual) sel.value = atual;
             if (!estado.aldeiaId && window.game_data?.village?.id) { estado.aldeiaId = window.game_data.village.id; salvar(); }
         }
+        await carregarFatores();
         await atualizar();
         log('Painel pronto. Escolha a estratégia ou construa manualmente pelos botões.');
         if (estado.auto) ligarAuto();
