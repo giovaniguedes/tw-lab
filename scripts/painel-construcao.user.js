@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TW Lab — Painel de Construção Inteligente
 // @namespace    https://github.com/giovaniguedes/tw-lab
-// @version      1.0.0
+// @version      1.0.1
 // @description  Painel interativo de construção: custos, tempo até poder pagar, sugestão da próxima obra, guardiões de fazenda/armazém e modo automático seguro. Feito no tw-lab.
 // @match        https://*.tribalwars.com.br/game.php*
 // @grant        none
@@ -468,6 +468,21 @@
                 </div>
             </div>`;
         document.body.appendChild(painel);
+
+        // Barra de rolagem fina e personalizada (painel e registro)
+        if (!document.getElementById('twlab-scrollbar-style')) {
+            const st = document.createElement('style');
+            st.id = 'twlab-scrollbar-style';
+            st.textContent = `
+                #twlab-painel, #twlab-log { scrollbar-width: thin; scrollbar-color: ${COR.acento} ${COR.bg}; }
+                #twlab-painel::-webkit-scrollbar, #twlab-log::-webkit-scrollbar { width: 6px; height: 6px; }
+                #twlab-painel::-webkit-scrollbar-track, #twlab-log::-webkit-scrollbar-track { background: ${COR.bg}; border-radius: 3px; }
+                #twlab-painel::-webkit-scrollbar-thumb, #twlab-log::-webkit-scrollbar-thumb { background: ${COR.linha}; border-radius: 3px; }
+                #twlab-painel::-webkit-scrollbar-thumb:hover, #twlab-log::-webkit-scrollbar-thumb:hover { background: ${COR.acento}; }
+                #twlab-painel::-webkit-scrollbar-corner, #twlab-log::-webkit-scrollbar-corner { background: transparent; }
+            `;
+            document.head.appendChild(st);
+        }
 
         document.getElementById('twlab-min').addEventListener('click', () => {
             estado.minimizado = !estado.minimizado; salvar();
