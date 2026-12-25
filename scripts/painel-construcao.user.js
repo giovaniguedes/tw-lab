@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TW Lab — Painel de Construção Inteligente
 // @namespace    https://github.com/giovaniguedes/tw-lab
-// @version      1.0.4
+// @version      1.1.0
 // @downloadURL  https://raw.githubusercontent.com/giovaniguedes/tw-lab/main/scripts/painel-construcao.user.js
 // @updateURL    https://raw.githubusercontent.com/giovaniguedes/tw-lab/main/scripts/painel-construcao.user.js
 // @description  Painel interativo de construção: custos, tempo até poder pagar, sugestão da próxima obra, guardiões de fazenda/armazém e modo automático seguro. Feito no tw-lab.
@@ -65,7 +65,7 @@
     // ESTADO (por mundo/servidor)
     // ============================================================
     const MUNDO = location.host.split('.')[0];
-    const VERSAO = '1.0.4'; // manter igual ao @version do cabeçalho
+    const VERSAO = '1.1.0'; // manter igual ao @version do cabeçalho
     const STORAGE_KEY = 'twlab_builder_' + MUNDO;
     const SLOTS_FILA = 2; // fila padrão sem premium; o jogo recusa além disso e o painel trata o erro
 
@@ -120,7 +120,26 @@
         if (!buildings) return null;
         const oc = html.match(/BuildingMain\.order_count\s*=\s*(\d+)/);
         const up = html.match(/upgrade_building_link\s*=\s*'([^']+)'/);
-        return { buildings, orderCount: oc ? parseInt(oc[1]) : 0, upgradeLink: up ? up[1] : null };
+        return { buildings, orderCount: oc ? parseInt(oc[1]) : 0, upgradeLink: up ? up[1] : null, fimFila: extrairFimFila(html) };
+    }
+
+    // Lê o relógio da fila: o instante em que a primeira ordem termina (libera vaga).
+    // Procura o data-endtime dos contadores na região da fila; se não achar, lê o
+    // texto do contador (h:mm:ss). Se nada servir, devolve null e quem chamou usa o intervalo.
+    function extrairFimFila(html) {
+        const ini = html.indexOf('build_queue');
+        const trecho = ini >= 0 ? html.slice(ini, ini + 20000) : html;
+        const agora = Date.now();
+        const fins = [];
+        for (const m of trecho.matchAll(/data-endtime="(\d+)"/g)) {
+            let t = parseInt(m[1], 10);
+            if (t < 1e11) t = t * 1000; // veio em segundos
+            if (t > agora - 60000 && t < agora + 86400000) fins.push(t);
+        }
+        if (fins.length) return Math.min(...fins);
+        const c = trecho.match(/(\d{1,3}):(\d{2}):(\d{2})/);
+        if (c) return agora + ((+c[1]) * 3600 + (+c[2]) * 60 + (+c[3])) * 1000;
+        return null;
     }
 
     async function minhasAldeias() {
@@ -260,7 +279,7 @@
                 if (!melhor || av.eta.segundos < melhor.av.eta.segundos) melhor = { id, av };
             }
         }
-        if (melhor) return { id: melhor.id, motivo: `Nada pronto agora — esta é a espera mais curta: ${fmtTempo(melhor.av.eta.segundos)}`, esperar: true };
+        if (melhor) return { id: melhor.id, motivo: `Nada pronto agora — esta é a espera mais curta: ${fmtTempo(melhor.av.eta.segundos)}`, esperar: true, segundos: melhor.av.eta.segundos };
         return null;
     }
 
@@ -394,24 +413,37 @@
     // ============================================================
     // MODO AUTOMÁTICO (com jitter humano e parada segura)
     // ============================================================
-    function agendarAuto() {
+    function agendarAuto(sug, construiu) {
         if (!estado.auto) return;
-        const base = Math.max(15, estado.intervaloSeg) * 1000;
-        const jitter = base * (0.7 + Math.random() * 0.6); // ±30% aleatório
-        timerAuto = setTimeout(cicloAuto, jitter);
+        let delay, modo;
+        if (construiu) { delay = 6000; modo = 'conferir a fila'; }
+        else if (dados && dados.orderCount >= SLOTS_FILA && dados.fimFila) {
+            delay = dados.fimFila - Date.now() + 4000; modo = 'relógio da obra';
+        } else if (sug && sug.esperar && isFinite(sug.segundos)) {
+            delay = sug.segundos * 1000 + 5000; modo = 'relógio dos recursos';
+        } else {
+            delay = Math.max(15, estado.intervaloSeg) * 1000 * (0.7 + Math.random() * 0.6); modo = 'intervalo base';
+        }
+        delay = Math.max(10000, Math.min(delay * (1 + Math.random() * 0.08), 15 * 60 * 1000));
+        const quando = new Date(Date.now() + delay).toLocaleTimeString('pt-BR');
+        const prox = document.getElementById('twlab-prox');
+        if (prox) prox.textContent = `Próxima verificação: ${quando} (${modo})`;
+        if (modo !== 'intervalo base') log(`Próxima verificação às ${quando} (${modo}).`);
+        timerAuto = setTimeout(cicloAuto, delay);
     }
     async function cicloAuto() {
         if (!estado.auto) return;
+        let sug = null, construiu = false;
         try {
             await atualizar();
-            if (dados && dados.orderCount < SLOTS_FILA) {
+            if (dados) {
                 const rec = recursosAtuais();
                 const ehAtual = aldeiaAtualId() === window.game_data?.village?.id;
-                const sug = recomendar(dados.buildings, rec, ehAtual);
-                if (sug && !sug.esperar) await acaoConstruir(sug.id);
+                sug = recomendar(dados.buildings, rec, ehAtual);
+                if (dados.orderCount < SLOTS_FILA && sug && !sug.esperar) { await acaoConstruir(sug.id); construiu = true; }
             }
         } catch (e) { log('Erro no ciclo automático: ' + e.message, COR.vermelho); }
-        agendarAuto();
+        agendarAuto(sug, construiu);
     }
     function ligarAuto() {
         estado.auto = true; salvar();
@@ -425,6 +457,8 @@
         if (timerAuto) { clearTimeout(timerAuto); timerAuto = null; }
         const btn = document.getElementById('twlab-auto');
         if (btn) { btn.textContent = 'Auto: desligado'; btn.style.background = COR.card; }
+        const prox = document.getElementById('twlab-prox');
+        if (prox) prox.textContent = '';
         if (motivo) log('Automático desligado: ' + motivo, COR.amarelo);
     }
 
@@ -462,8 +496,9 @@
                 <div style="display:flex;gap:6px;align-items:center;font-size:11px;color:${COR.dim};">
                     <span>Verificar a cada</span>
                     <input id="twlab-intervalo" type="number" value="${estado.intervaloSeg}" min="15" max="600" style="width:56px;background:${COR.bg};border:1px solid ${COR.linha};color:${COR.texto};border-radius:4px;text-align:center;padding:3px;">
-                    <span>segundos (com variação aleatória)</span>
+                    <span>segundos (base)</span>
                 </div>
+                <div id="twlab-prox" style="font-size:11px;color:${COR.dim};min-height:13px;"></div>
                 <div id="twlab-lista" style="display:flex;flex-direction:column;gap:6px;"></div>
                 <div>
                     <div style="font-size:10px;color:${COR.dim};text-transform:uppercase;letter-spacing:.5px;margin-bottom:4px;">Registro</div>
