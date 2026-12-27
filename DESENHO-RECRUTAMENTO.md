@@ -239,7 +239,7 @@ própria tela do jogo** (como o Painel de Construção), não em aba separada:
 
 ## (d) Decisões do Giovani (enquete respondida em 2026-12-27)
 
-1. Escopo da v1: **uma aldeia selecionada** por vez (como o Painel de Construção).
+1. Escopo: **rodar em TODAS as aldeias em rodízio** (ele marcou "uma selecionada" na enquete, questionou ao ver a v1 pronta e corrigiu em 27/12 19:01: expandir pra todas — cada aldeia com sua composição; completa sai do rodízio). A v1.0.0 saiu de uma aldeia; a expansão é a v1.1.0.
 2. Dentro do prédio: leva **proporcional** à falta (padrão V12).
 3. Reserva de recursos: **% do armazém**.
 4. Teto de fila por prédio: **sem teto**.

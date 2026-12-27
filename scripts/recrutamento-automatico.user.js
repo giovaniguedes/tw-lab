@@ -1,10 +1,10 @@
 // ==UserScript==
 // @name         TW Lab — Recrutamento Automático
 // @namespace    https://github.com/giovaniguedes/tw-lab
-// @version      1.0.0
+// @version      1.1.0
 // @downloadURL  https://raw.githubusercontent.com/giovaniguedes/tw-lab/main/scripts/recrutamento-automatico.user.js
 // @updateURL    https://raw.githubusercontent.com/giovaniguedes/tw-lab/main/scripts/recrutamento-automatico.user.js
-// @description  Recrutamento automático por composição-alvo: uma aldeia selecionada, leva proporcional à falta, reserva em % do armazém, custos oficiais do mundo e painel na própria tela. Feito no tw-lab.
+// @description  Recrutamento automático por composição-alvo: rodízio por TODAS as aldeias (cada uma com sua composição; completa sai do rodízio), leva proporcional à falta, reserva em % do armazém, custos oficiais do mundo e painel na própria tela. Feito no tw-lab.
 // @match        https://*.tribalwars.com.br/game.php*
 // @grant        none
 // @run-at       document-idle
@@ -59,7 +59,7 @@
     // ESTADO (por mundo/servidor)
     // ============================================================
     const MUNDO = location.host.split('.')[0];
-    const VERSAO = '1.0.0'; // manter igual ao @version do cabeçalho
+    const VERSAO = '1.1.0'; // manter igual ao @version do cabeçalho
     const STORAGE_KEY = 'twlab_recruit_' + MUNDO;
 
     let estado = {
@@ -82,15 +82,35 @@
             const s = JSON.parse(localStorage.getItem(STORAGE_KEY) || 'null');
             if (s && typeof s === 'object') estado = Object.assign(estado, s);
             if (!estado.composicoes || typeof estado.composicoes !== 'object') estado.composicoes = {};
+            // Migração v1.0.0 → v1.1.0: na v1 a composição salva já estava EM USO
+            // (a da aldeia selecionada era a composição ativa do script), então as
+            // entradas antigas — que não têm a flag — nascem com definida = true,
+            // pra nenhuma composição já salva se perder na virada pro rodízio.
+            // Da v1.1 em diante, composição nova nasce com definida = false e só
+            // entra no rodízio quando ele aplica um preset ou edita um número.
+            Object.values(estado.composicoes).forEach(c => {
+                if (c && typeof c === 'object' && c.definida === undefined) c.definida = true;
+            });
         } catch (e) {}
     }
 
+    // Composição de trabalho do painel (foco/editor): cria a entrada se não existir.
+    // Entrada nova nasce NÃO definida (definida = false): aparecer no editor não
+    // basta pra aldeia entrar no rodízio — só preset aplicado ou número editado define.
     function getComposicao(villageId) {
-        if (!villageId) return { preset: 'ataque', alvo: { ...PRESETS.ataque.alvo } };
+        if (!villageId) return { preset: 'ataque', definida: false, alvo: { ...PRESETS.ataque.alvo } };
         if (!estado.composicoes[villageId]) {
-            estado.composicoes[villageId] = { preset: 'ataque', alvo: { ...PRESETS.ataque.alvo } };
+            estado.composicoes[villageId] = { preset: 'ataque', definida: false, alvo: { ...PRESETS.ataque.alvo } };
         }
         return estado.composicoes[villageId];
+    }
+
+    // Composição que vale pro rodízio: só a DEFINIDA por ele (preset aplicado ou
+    // número editado no editor). Sem entrada, ou com definida = false, devolve null
+    // e a aldeia é pulada no ciclo, com o motivo no log.
+    function composicaoDefinida(villageId) {
+        const c = estado.composicoes[villageId];
+        return (c && c.definida) ? c : null;
     }
 
     // ============================================================
@@ -505,10 +525,19 @@
     }
 
     // ============================================================
-    // CICLO DE RECRUTAMENTO (manual e automático usam o mesmo motor)
+    // CICLO DE RECRUTAMENTO (rodízio por todas as aldeias — v1.1)
     // ============================================================
     let painel = null, aldeias = [], dadosAldeia = null;
-    let cicloRodando = false, timerAuto = null, vigiaTimer = null, esperaAlvo = null;
+    let cicloRodando = false, timerAuto = null, vigiaTimer = null;
+
+    // Rodízio: resumo da última leitura de cada aldeia (pra tabela do painel),
+    // conjunto das aldeias que já bateram a composição nesta sessão (ficam FORA
+    // do rodízio até a composição mudar ou a página recarregar) e os recursos
+    // que o vigia local espera ver na aldeia aberta pra acordar mais cedo.
+    const resumoAldeias = {};          // { [aldeiaId]: { percentual, completo, semComp, vazia, popLivre, status } }
+    const completasNaSessao = new Set();
+    let esperaAlvos = {};              // { [aldeiaId]: { wood, stone, iron } }
+    let ultimasPuladas = '';           // assinatura das puladas do último ciclo (pra não repetir o aviso)
 
     function aldeiaSelecionada() { return estado.aldeiaId || window.game_data?.village?.id || null; }
 
@@ -523,6 +552,33 @@
         return d;
     }
 
+    // Lê TODAS as aldeias (sem recrutar) pra montar a tabela do rodízio e o
+    // detalhe da aldeia em foco. Usado na abertura do painel e no botão
+    // "Carregar dados". Aldeia sem composição definida só ganha o status —
+    // a leitura dela serve pra mostrar a população livre na tabela.
+    async function carregarTodas() {
+        if (!CUSTOS) await carregarCustos();
+        if (!aldeias.length) aldeias = await minhasAldeias();
+        for (const a of aldeias) {
+            const dados = await lerAldeia(a.id);
+            if (!dados) continue;
+            if (dados.sessaoErro) { desligarAuto('sessão caiu — faça login de novo'); log('A sessão caiu. Automático desligado.', 'error'); return; }
+            if (String(dados.id) === String(aldeiaSelecionada())) dadosAldeia = dados;
+            const comp = composicaoDefinida(a.id);
+            if (comp) {
+                const av = avaliar(dados, comp);
+                registrarResumo(dados, av, comp);
+                if (av.completo) completasNaSessao.add(a.id); else completasNaSessao.delete(a.id);
+            } else {
+                resumoAldeias[a.id] = Object.assign({}, resumoAldeias[a.id], {
+                    percentual: null, completo: false, semComp: true, vazia: false,
+                    popLivre: dados.popLivre, status: 'sem composição definida'
+                });
+            }
+        }
+        render();
+    }
+
     // Executa as levas calculadas: por prédio, lê a tela (CSRF + máximos do jogo),
     // corta a leva pelo máximo do jogo e enfileira unidade a unidade pelo POST nativo.
     async function executarLevas(dados, comp, av, leva) {
@@ -532,7 +588,7 @@
             const q0 = leva.levas[predio];
             if (!q0) continue;
             const tela = await telaPredio(dados.id, predio);
-            if (!tela) { log(`${PREDIOS[predio]}: não consegui abrir a tela do prédio.`, 'error'); continue; }
+            if (!tela) { log(`${dados.nome} · ${PREDIOS[predio]}: não consegui abrir a tela do prédio.`, 'error'); continue; }
             if (tela.sessaoErro) { desligarAuto('sessão caiu — faça login de novo'); break; }
             for (const [u, qtdBruta] of Object.entries(q0)) {
                 if (qtdBruta <= 0) continue;
@@ -540,10 +596,10 @@
                 const maxJogo = tela.maximos[u];
                 const qtd = maxJogo == null ? 0 : Math.min(qtdBruta, maxJogo);
                 if (qtd <= 0) {
-                    log(`${PREDIOS[predio]}: ${UNIDADES[u].nome} — o jogo não permite recrutar agora (máximo 0).`, 'warning');
+                    log(`${dados.nome} · ${PREDIOS[predio]}: ${UNIDADES[u].nome} — o jogo não permite recrutar agora (máximo 0).`, 'warning');
                     continue;
                 }
-                if (qtd < qtdBruta) log(`${PREDIOS[predio]}: leva de ${UNIDADES[u].nome} cortada de ${fmtNum(qtdBruta)} pra ${fmtNum(qtd)} pelo máximo do jogo.`, 'warning');
+                if (qtd < qtdBruta) log(`${dados.nome} · ${PREDIOS[predio]}: leva de ${UNIDADES[u].nome} cortada de ${fmtNum(qtdBruta)} pra ${fmtNum(qtd)} pelo máximo do jogo.`, 'warning');
                 const r = await treinar(dados.id, predio, u, qtd, tela.csrf);
                 if (r.ok) {
                     recrutado += qtd;
@@ -551,11 +607,11 @@
                     estado.recrutadosTotal += qtd;
                     salvar();
                     if (dados.tropas[u]) { dados.tropas[u].naFila += qtd; dados.tropas[u].total += qtd; }
-                    log(`${PREDIOS[predio]}: +${fmtNum(qtd)} ${UNIDADES[u].nome} enfileirados.`, 'success');
+                    log(`${dados.nome} · ${PREDIOS[predio]}: +${fmtNum(qtd)} ${UNIDADES[u].nome} enfileirados.`, 'success');
                 } else {
                     if (r.sessaoErro) { desligarAuto('sessão caiu — faça login de novo'); return { recrutado, filaCheia }; }
                     if (r.filaCheia) filaCheia = true;
-                    log(`${PREDIOS[predio]}: ${UNIDADES[u].nome} não entrou — ${r.motivo}.`, 'error');
+                    log(`${dados.nome} · ${PREDIOS[predio]}: ${UNIDADES[u].nome} não entrou — ${r.motivo}.`, 'error');
                 }
                 await esperar(jitter(450, 0.35));
             }
@@ -565,47 +621,151 @@
 
     let abortarCiclo = false; // ligado pelo botão Parar/desligarAuto: o ciclo em curso para no próximo passo
 
-    // Um ciclo completo: lê, avalia, recruta o que couber e devolve o resumo
-    // (quem chama decide se agenda o próximo — automático — ou para por aqui).
-    async function executarCiclo() {
-        abortarCiclo = false;
-        const vid = aldeiaSelecionada();
-        if (!vid) { log('Nenhuma aldeia selecionada.', 'warning'); return null; }
-        if (!CUSTOS) await carregarCustos();
-        if (!CUSTOS) { log('Não consegui ler os custos oficiais do mundo (get_unit_info).', 'error'); return null; }
-        const dados = await atualizar('silencioso');
-        if (!dados) return null;
-        const comp = getComposicao(vid);
+    // Guarda o resumo da última avaliação de uma aldeia (linha da tabela do rodízio)
+    function registrarResumo(dados, av, comp) {
+        const faltaTotal = Object.values(av.faltas || {}).reduce((s, n) => s + n, 0);
+        resumoAldeias[dados.id] = {
+            percentual: av.temAlvo ? av.percentual : null,
+            completo: !!av.completo,
+            semComp: false,
+            vazia: !av.temAlvo,
+            popLivre: dados.popLivre,
+            status: av.completo ? 'completa'
+                : (!av.temAlvo ? 'composição vazia'
+                : `ativa — faltam ${fmtNum(faltaTotal)}`)
+        };
+    }
+
+    // Um ciclo de UMA aldeia já lida: avalia, recruta o que couber e devolve o
+    // resumo (é o motor da v1, agora parametrizado pela aldeia — o rodízio chama
+    // isto pra cada aldeia, com exatamente as mesmas guardas da v1.0.0).
+    async function executarCicloAldeia(dados) {
+        const comp = composicaoDefinida(dados.id);
         const av = avaliar(dados, comp);
-        if (!av.temAlvo) { log('A composição desta aldeia está vazia — abra "Composição" e defina os alvos.', 'warning'); return { completo: false, vazio: true }; }
-        if (av.completo) {
-            log(`Composição completa nesta aldeia (${av.percentual}%). Nada a recrutar.`, 'success');
-            return { completo: true };
-        }
+        registrarResumo(dados, av, comp);
+        if (av.completo) return { completo: true, recrutado: 0 };
         const leva = calcularLeva(dados, comp, av);
         if (leva.totalUnidades <= 0) {
             const motivos = [];
             if (leva.cortouPop) motivos.push('população livre acabou (ou ficou só a folga configurada)');
             if (leva.cortouRecurso) motivos.push(`recursos acima da reserva (${estado.reservaPct}% do armazém) não cobrem nenhuma leva`);
-            log(`Ainda falta tropa, mas a leva não saiu: ${motivos.join('; ') || 'nada recrutável agora'}.`, 'warning');
+            log(`${dados.nome}: ainda falta tropa, mas a leva não saiu: ${motivos.join('; ') || 'nada recrutável agora'}.`, 'warning');
             const eta = etaProximaLeva(dados, comp, av, leva.piso);
             return { completo: false, recrutado: 0, etaSegundos: eta.segundos, esperaAlvo: eta.esperaAlvo, piso: leva.piso };
         }
-        if (leva.cortouRecurso) log(`Leva cortada pela reserva de ${estado.reservaPct}% do armazém — recrutando só o que passa dela.`, 'warning');
+        if (leva.cortouRecurso) log(`${dados.nome}: leva cortada pela reserva de ${estado.reservaPct}% do armazém — recrutando só o que passa dela.`, 'warning');
         const res = await executarLevas(dados, comp, av, leva);
-        estado.ciclos++;
-        salvar();
-        render();
         const avDepois = avaliar(dados, comp);
-        if (avDepois.completo) {
-            log('Composição completa com esta leva. Trabalho terminado nesta aldeia.', 'success');
-            return { completo: true, recrutado: res.recrutado };
-        }
+        registrarResumo(dados, avDepois, comp);
+        if (avDepois.completo) return { completo: true, recrutado: res.recrutado };
         const eta = etaProximaLeva(dados, comp, avDepois, leva.piso);
         return {
             completo: false, recrutado: res.recrutado, filaCheia: res.filaCheia,
             etaSegundos: eta.segundos, esperaAlvo: eta.esperaAlvo,
             fimFila: fimDaFilaMaisCedo(dados)
+        };
+    }
+
+    // O RODÍZIO (v1.1): percorre TODAS as aldeias da conta, na ordem da lista,
+    // aplicando a cada uma a mesma lógica da v1.0.0. Regras do rodízio:
+    //  - aldeia SEM composição definida é pulada (aviso resumido no log, uma vez
+    //    por mudança no conjunto de puladas — não a cada ciclo);
+    //  - composição definida mas toda zerada ("composição vazia") também é pulada;
+    //  - aldeia que bate a composição entra em completasNaSessao e SAI do rodízio
+    //    (editar a composição dela no editor devolve a aldeia pro rodízio);
+    //  - erro de sessão em qualquer leitura/POST para TUDO na hora (desligarAuto).
+    // Devolve o resumo do passe: quem chamou (automático) agenda o próximo pelo
+    // despertar mais cedo entre as aldeias ativas.
+    async function executarRodizio() {
+        abortarCiclo = false;
+        if (!CUSTOS) await carregarCustos();
+        if (!CUSTOS) { log('Não consegui ler os custos oficiais do mundo (get_unit_info).', 'error'); return null; }
+        const lista = await minhasAldeias();
+        if (lista.length) aldeias = lista;
+        if (!aldeias.length) { log('Não consegui listar suas aldeias (village.txt).', 'error'); return null; }
+
+        let recrutadoTotal = 0, definidas = 0, completas = 0;
+        let menorEta = Infinity, fimFilaCedo = null, algumaFilaCheia = false;
+        const puladas = [], vazias = [];
+        esperaAlvos = {};
+
+        for (const a of aldeias) {
+            if (abortarCiclo) break;
+            const comp = composicaoDefinida(a.id);
+            if (!comp) {
+                resumoAldeias[a.id] = Object.assign({}, resumoAldeias[a.id], {
+                    percentual: null, completo: false, semComp: true, status: 'sem composição definida'
+                });
+                puladas.push(a.nome);
+                continue;
+            }
+            definidas++;
+            if (completasNaSessao.has(a.id)) {
+                completas++;
+                resumoAldeias[a.id] = Object.assign({}, resumoAldeias[a.id], { completo: true, status: 'completa' });
+                continue;
+            }
+            const dados = await lerAldeia(a.id);
+            if (!dados) { log(`${a.nome}: não consegui ler a tela de treino — pulando neste ciclo.`, 'error'); continue; }
+            if (dados.sessaoErro) { desligarAuto('sessão caiu — faça login de novo'); log('A sessão caiu. Automático desligado.', 'error'); return { sessaoErro: true }; }
+            if (String(dados.id) === String(aldeiaSelecionada())) dadosAldeia = dados;
+            const av0 = avaliar(dados, comp);
+            if (!av0.temAlvo) {
+                resumoAldeias[a.id] = Object.assign({}, resumoAldeias[a.id], {
+                    percentual: null, completo: false, semComp: false, vazia: true,
+                    popLivre: dados.popLivre, status: 'composição vazia'
+                });
+                vazias.push(a.nome);
+                continue;
+            }
+            if (av0.completo) {
+                completasNaSessao.add(a.id);
+                completas++;
+                registrarResumo(dados, av0, comp);
+                log(`${a.nome} (${a.coord}): composição completa (${av0.percentual}%). Saiu do rodízio.`, 'success');
+                continue;
+            }
+            const info = await executarCicloAldeia(dados);
+            if (info) {
+                recrutadoTotal += info.recrutado || 0;
+                if (info.completo) {
+                    completasNaSessao.add(a.id);
+                    completas++;
+                    log(`${a.nome} (${a.coord}): composição completa com esta leva. Saiu do rodízio.`, 'success');
+                } else {
+                    if (info.filaCheia && info.fimFila) {
+                        algumaFilaCheia = true;
+                        if (!fimFilaCedo || info.fimFila < fimFilaCedo) fimFilaCedo = info.fimFila;
+                    }
+                    if (isFinite(info.etaSegundos) && info.etaSegundos > 0) {
+                        menorEta = Math.min(menorEta, info.etaSegundos);
+                        if (info.esperaAlvo) esperaAlvos[a.id] = info.esperaAlvo;
+                    } else if (info.etaSegundos === 0) menorEta = 0;
+                }
+            }
+            render();
+            await esperar(jitter(600, 0.4));
+        }
+
+        // Aviso das puladas só quando o conjunto muda (não repetir a cada ciclo)
+        const chavePuladas = puladas.join('|') + '#' + vazias.join('|');
+        if (chavePuladas && chavePuladas !== ultimasPuladas) {
+            if (puladas.length) log(`Fora do rodízio, sem composição definida: ${puladas.join(', ')}. Defina a composição de uma aldeia pelo foco + "Composição" pra ela entrar.`, 'warning');
+            if (vazias.length) log(`Fora do rodízio, com a composição toda zerada: ${vazias.join(', ')}.`, 'warning');
+        }
+        ultimasPuladas = chavePuladas;
+
+        estado.ciclos++;
+        salvar();
+        render();
+        if (definidas === 0) {
+            log('Nenhuma aldeia tem composição definida — o rodízio não tem o que fazer.', 'warning');
+            return { semComposicao: true, recrutado: 0 };
+        }
+        return {
+            recrutado: recrutadoTotal,
+            todasCompletas: (definidas - completas) <= 0,
+            etaSegundos: menorEta, fimFila: fimFilaCedo, filaCheia: algumaFilaCheia
         };
     }
 
@@ -619,14 +779,15 @@
     // ============================================================
     function agendarAuto(info) {
         if (!estado.auto) return;
-        esperaAlvo = null;
         let delay, modo;
-        if (info && info.completo) return; // o ciclo já desligou
-        if (info && info.recrutado > 0) { delay = 6000; modo = 'conferir a fila'; }
+        if (info && info.todasCompletas) return; // o cicloAuto já desligou
+        if (info && info.recrutado > 0) { delay = 6000; modo = 'conferir as filas'; }
         else if (info && info.filaCheia && info.fimFila) { delay = info.fimFila - Date.now() + 4000; modo = 'relógio da fila'; }
-        else if (info && info.etaSegundos && isFinite(info.etaSegundos) && info.etaSegundos > 0) {
+        else if (info && isFinite(info.etaSegundos) && info.etaSegundos > 0) {
+            // info.etaSegundos já é o MENOR ETA entre as aldeias ativas do rodízio:
+            // o despertador é o mais cedo de todas (os recursos-alvo de cada aldeia
+            // ficam em esperaAlvos, pro vigia local acordar ainda mais cedo).
             delay = info.etaSegundos * 1000 + 5000; modo = 'relógio dos recursos';
-            esperaAlvo = info.esperaAlvo || null;
         } else {
             delay = Math.max(15, estado.intervaloSeg) * 1000 * (0.7 + Math.random() * 0.6); modo = 'intervalo base';
         }
@@ -643,35 +804,40 @@
         if (!estado.auto || cicloRodando) { if (estado.auto && !cicloRodando) agendarAuto(null); return; }
         cicloRodando = true;
         let info = null;
-        try { info = await executarCiclo(); }
+        try { info = await executarRodizio(); }
         catch (e) { log('Erro no ciclo automático: ' + e.message, 'error'); }
         cicloRodando = false;
-        if (info && info.completo && estado.auto) { desligarAuto('composição completa'); return; }
+        if (info && info.semComposicao && estado.auto) { desligarAuto('nenhuma aldeia com composição definida'); return; }
+        if (info && info.todasCompletas && estado.auto) { desligarAuto('todas as composições completas'); return; }
         agendarAuto(info);
     }
 
     // Vigia local (20s): lê só os contadores do topo da aldeia aberta, sem requisição.
-    // Se os recursos da leva em espera completarem antes do despertador (ex.: coleta
-    // que voltou), acorda o ciclo na hora. Só vale se a aldeia aberta é a selecionada.
+    // Se os recursos da leva em espera DA ALDEIA ABERTA completarem antes do
+    // despertador (ex.: coleta que voltou), acorda o rodízio na hora. As demais
+    // aldeias seguem pelo relógio — o vigia só enxerga a aldeia aberta na tela.
     function vigiaTick() {
-        if (!estado.auto || !esperaAlvo) return;
-        if (String(aldeiaSelecionada()) !== String(window.game_data?.village?.id || '')) return;
+        if (!estado.auto) return;
+        const vidAberta = window.game_data?.village?.id;
+        if (vidAberta == null) return;
+        const alvo = esperaAlvos[vidAberta];
+        if (!alvo) return;
         const aoVivo = recursosAoVivo();
-        if (REC.every(r => aoVivo[r] >= (esperaAlvo[r] || 0))) {
-            log('Recursos completaram antes do previsto — verificando agora.', 'success');
-            esperaAlvo = null;
+        if (REC.every(r => aoVivo[r] >= (alvo[r] || 0))) {
+            log('Recursos da aldeia aberta completaram antes do previsto — verificando agora.', 'success');
+            delete esperaAlvos[vidAberta];
             if (timerAuto) { clearTimeout(timerAuto); timerAuto = null; }
             cicloAuto();
         }
     }
     function iniciarVigia() { if (!vigiaTimer) vigiaTimer = setInterval(vigiaTick, 20000); }
-    function pararVigia() { if (vigiaTimer) { clearInterval(vigiaTimer); vigiaTimer = null; } esperaAlvo = null; }
+    function pararVigia() { if (vigiaTimer) { clearInterval(vigiaTimer); vigiaTimer = null; } esperaAlvos = {}; }
 
     function ligarAuto() {
         if (estado.auto) return;
         estado.auto = true; salvar();
         pintarBotaoAuto();
-        log('Automático ligado — uma aldeia por vez, leva proporcional, reserva respeitada.', 'success');
+        log('Automático ligado — rodízio por todas as aldeias com composição definida, leva proporcional, reserva respeitada.', 'success');
         iniciarVigia();
         cicloAuto();
     }
@@ -744,14 +910,15 @@
             `<button id="twrec-min" class="twrec-btn twrec-btn-ghost twrec-btn-sm" title="Minimizar">${estado.minimizado ? '+' : '−'}</button>`);
 
         ui.configBar([
-            { label: 'Aldeia', id: 'twrec-cfg-aldeia', type: 'select', value: aldeiaSelecionada(), options: aldeias.map(a => ({ value: a.id, label: `${a.nome} (${a.coord})` })) },
+            { label: 'Aldeia (foco)', id: 'twrec-cfg-aldeia', type: 'select', value: aldeiaSelecionada(), options: aldeias.map(a => ({ value: a.id, label: `${a.nome} (${a.coord})` })) },
             { label: 'Reserva', id: 'twrec-cfg-reserva', type: 'number', value: estado.reservaPct, min: 0, max: 90, step: 1, unit: '% do armazém' },
             { label: 'Folga de população', id: 'twrec-cfg-folga', type: 'number', value: estado.folgaPop, min: 0, step: 1, unit: 'pop' },
             { label: 'Verificar a cada', id: 'twrec-cfg-intervalo', type: 'number', value: estado.intervaloSeg, min: 15, max: 600, step: 5, unit: 's (base)' }
         ], (id, val) => {
             if (id === 'twrec-cfg-aldeia') {
                 estado.aldeiaId = parseInt(val) || null; salvar();
-                log('Aldeia selecionada trocada. Lendo os dados dela...');
+                log('Foco trocado — é a aldeia mostrada no detalhe e editada em "Composição" (o rodízio cobre todas). Lendo os dados dela...');
+                if (estado.editorAberto) renderEditor();
                 atualizar();
             } else if (id === 'twrec-cfg-reserva') {
                 estado.reservaPct = Math.max(0, Math.min(95, Math.round(val) || 0)); salvar();
@@ -767,8 +934,8 @@
         });
 
         ui.statsStrip([
-            { title: 'População livre', items: [{ icon: '', id: 'twrec-stat-pop' }] },
-            { title: 'Progresso da composição', items: [{ icon: '', id: 'twrec-stat-prog' }] },
+            { title: 'Aldeias no rodízio', items: [{ icon: '', id: 'twrec-stat-aldeias' }] },
+            { title: 'Progresso geral (média)', items: [{ icon: '', id: 'twrec-stat-prog' }] },
             { title: 'Recrutados (sessão / total)', items: [{ icon: '', id: 'twrec-stat-sessao' }, { icon: '/', id: 'twrec-stat-total' }] },
             { title: 'Próxima verificação', items: [{ icon: '', id: 'twrec-stat-prox' }] }
         ]);
@@ -784,7 +951,12 @@
 
         ui.mainLayout(`
             <div id="twrec-resumo" style="font-size:12px;margin-bottom:10px;">Carregando...</div>
+            <div style="font-weight:700;font-size:12px;margin:6px 0 4px;">Rodízio — todas as aldeias</div>
+            <div style="overflow-x:auto;margin-bottom:12px;">
+                ${ui.tableHTML(['Aldeia', 'Composição', 'Pop livre', 'Progresso', 'Status'], 'twrec-tbody-rodizio')}
+            </div>
             <div id="twrec-editor" style="display:${estado.editorAberto ? 'block' : 'none'};margin-bottom:12px;"></div>
+            <div style="font-weight:700;font-size:12px;margin:6px 0 4px;">Detalhe da aldeia em foco</div>
             <div style="overflow-x:auto;">
                 ${ui.tableHTML(['Unidade', 'Saldo líquido', 'Alvo', 'Falta', 'Progresso'], 'twrec-tbody')}
             </div>`,
@@ -798,7 +970,7 @@
         });
         document.getElementById('twrec-btn-carregar').addEventListener('click', async (e) => {
             ui.btnLoading('twrec-btn-carregar', 'Lendo...');
-            await atualizar();
+            await carregarTodas();
             ui.btnRestore('twrec-btn-carregar', 'Carregar dados');
         });
         document.getElementById('twrec-btn-auto').addEventListener('click', () => {
@@ -809,7 +981,7 @@
             if (cicloRodando) { log('Já tem um ciclo rodando — aguarde terminar.', 'warning'); return; }
             cicloRodando = true;
             ui.btnLoading('twrec-btn-uma-vez', 'Recrutando...');
-            try { await executarCiclo(); } catch (e) { log('Erro no ciclo manual: ' + e.message, 'error'); }
+            try { await executarRodizio(); } catch (e) { log('Erro no ciclo manual: ' + e.message, 'error'); }
             cicloRodando = false;
             ui.btnRestore('twrec-btn-uma-vez', 'Recrutar agora');
         });
@@ -857,26 +1029,69 @@
     }
 
     // ============================================================
-    // RENDER (resumo + tabela por prédio)
+    // RENDER (estatísticas gerais + tabela do rodízio + detalhe do foco)
     // ============================================================
+    function renderStatsGerais() {
+        let definidas = 0, completas = 0, somaPct = 0, comPct = 0;
+        for (const a of aldeias) {
+            if (!composicaoDefinida(a.id)) continue;
+            definidas++;
+            const r = resumoAldeias[a.id];
+            if (r && r.completo) completas++;
+            if (r && r.percentual != null) { somaPct += r.percentual; comPct++; }
+        }
+        ui.updateStat('twrec-stat-aldeias', aldeias.length
+            ? `${definidas - completas} ativas · ${completas} completas · ${aldeias.length} no total`
+            : '—');
+        ui.updateStat('twrec-stat-prog', comPct ? Math.floor(somaPct / comPct) + '%' : '—');
+        ui.updateStat('twrec-stat-sessao', estado.recrutadosSessao);
+        ui.updateStat('twrec-stat-total', estado.recrutadosTotal);
+    }
+
+    function renderRodizio() {
+        const tbody = document.getElementById('twrec-tbody-rodizio');
+        if (!tbody) return;
+        if (!aldeias.length) {
+            tbody.innerHTML = ui.emptyRowHTML('', 'Nenhuma aldeia encontrada', 'Confira se você está logado', 5);
+            return;
+        }
+        const foco = aldeiaSelecionada();
+        let html = '';
+        for (const a of aldeias) {
+            const comp = composicaoDefinida(a.id);
+            const r = resumoAldeias[a.id];
+            const nomeComp = comp
+                ? (comp.preset === 'personalizado' ? 'Personalizado' : (PRESETS[comp.preset]?.nome || 'Personalizado'))
+                : '—';
+            const pct = (comp && r && r.percentual != null) ? r.percentual : null;
+            const status = (r && r.status) || (comp ? 'aguardando leitura' : 'sem composição definida');
+            html += `<tr>
+                <td><span class="twrec-village-name">${a.nome}</span> <span style="color:var(--twui-text-dim);font-size:10px;">(${a.coord})</span>${String(a.id) === String(foco) ? ' <span style="font-size:10px;color:var(--twui-green);">foco</span>' : ''}</td>
+                <td>${nomeComp}</td>
+                <td>${r && r.popLivre != null ? fmtNum(r.popLivre) : '—'}</td>
+                <td>${pct != null ? `<div class="twrec-fill-bar"><div class="twrec-fill-inner" style="width:${pct}%;background:var(--twui-green);"></div></div><span style="font-size:10px;">${pct}%</span>` : '—'}</td>
+                <td>${status}</td>
+            </tr>`;
+        }
+        tbody.innerHTML = html;
+    }
+
     function render() {
         if (!painel) return;
+        renderStatsGerais();
+        renderRodizio();
         const vid = aldeiaSelecionada();
         const resumo = document.getElementById('twrec-resumo');
         const tbody = document.getElementById('twrec-tbody');
-        if (!dadosAldeia || dadosAldeia.id !== vid) {
-            if (resumo) resumo.innerHTML = 'Sem dados ainda — clique em <b>Carregar dados</b>.';
-            if (tbody) tbody.innerHTML = ui.emptyRowHTML('', 'Nenhum dado carregado', 'Carregue os dados da aldeia selecionada', 5);
+        if (!dadosAldeia || String(dadosAldeia.id) !== String(vid)) {
+            if (resumo) resumo.innerHTML = 'Sem dados da aldeia em foco ainda — clique em <b>Carregar dados</b>.';
+            if (tbody) tbody.innerHTML = ui.emptyRowHTML('', 'Nenhum dado carregado', 'Carregue os dados das aldeias', 5);
             return;
         }
         const d = dadosAldeia;
-        const comp = getComposicao(vid);
+        const definida = composicaoDefinida(vid);
+        const comp = definida || { preset: 'personalizado', alvo: {} };
         const av = avaliar(d, comp);
-
-        ui.updateStat('twrec-stat-pop', d.popLivre);
-        ui.updateStat('twrec-stat-prog', av.temAlvo ? av.percentual + '%' : '—');
-        ui.updateStat('twrec-stat-sessao', estado.recrutadosSessao);
-        ui.updateStat('twrec-stat-total', estado.recrutadosTotal);
 
         const pisoTxt = REC.map(r => `${REC_NOME[r]} ≥ ${fmtNum(Math.ceil(d.recursos.storageMax * (estado.reservaPct || 0) / 100))}`).join(' · ');
         if (resumo) resumo.innerHTML =
@@ -884,7 +1099,10 @@
             `Madeira <b>${fmtNum(d.recursos.wood)}</b> · Argila <b>${fmtNum(d.recursos.stone)}</b> · Ferro <b>${fmtNum(d.recursos.iron)}</b> · ` +
             `Armazém <b>${fmtNum(d.recursos.storageMax)}</b> · Pop <b>${fmtNum(d.popAtual)}/${fmtNum(d.popMax)}</b><br>` +
             `<span style="opacity:.75">Reserva de ${estado.reservaPct}% intocável: ${pisoTxt}. ` +
-            (av.completo ? '<b>Composição completa.</b>' : av.temAlvo ? `Progresso: <b>${av.percentual}%</b> da composição.` : 'Composição vazia — abra "Composição" e defina os alvos.') + '</span>';
+            (!definida ? 'Esta aldeia está <b>fora do rodízio</b> (sem composição definida) — abra "Composição" pra definir a dela.'
+                : av.completo ? '<b>Composição completa.</b>'
+                : av.temAlvo ? `Progresso: <b>${av.percentual}%</b> da composição.`
+                : 'Composição toda zerada — esta aldeia está fora do rodízio.') + '</span>';
 
         let html = '';
         for (const predio of ORDEM_PREDIOS) {
@@ -933,14 +1151,16 @@
         const comp = getComposicao(vid);
         const mundo = dadosAldeia?.unidadesMundo || unidadesDoMundo();
         const nomePreset = comp.preset === 'personalizado' ? 'Personalizado' : (PRESETS[comp.preset]?.nome || 'Personalizado');
+        const infoFoco = aldeias.find(a => String(a.id) === String(vid));
 
         let html = `<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:4px;">
             <b>Composição-alvo</b>
-            <span style="font-size:11px;opacity:.75">preset atual: <b id="twrec-preset-nome">${nomePreset}</b></span>
+            <span style="font-size:11px;opacity:.75">de <b>${infoFoco ? `${infoFoco.nome} (${infoFoco.coord})` : 'aldeia em foco'}</b> · preset atual: <b id="twrec-preset-nome">${nomePreset}</b></span>
             <button id="twrec-preset-ataque" class="twrec-btn twrec-btn-ghost twrec-btn-sm">Aplicar Ataque</button>
             <button id="twrec-preset-defesa" class="twrec-btn twrec-btn-ghost twrec-btn-sm">Aplicar Defesa</button>
         </div>
-        <div style="font-size:11px;opacity:.75;margin-bottom:6px;">Os números são o TOTAL final desejado por unidade (aldeia + produção + fila, pelo saldo líquido). Mudou um número, já salvou — e o preset vira Personalizado.</div>`;
+        ${comp.definida ? '' : '<div style="font-size:11px;color:var(--twui-yellow, #d8a723);margin-bottom:6px;">Esta aldeia ainda está FORA do rodízio: aplique um preset ou ajuste um número pra definir a composição dela.</div>'}
+        <div style="font-size:11px;opacity:.75;margin-bottom:6px;">Os números são o TOTAL final desejado por unidade (aldeia + produção + fila, pelo saldo líquido). Mudou um número, já salvou — e o preset vira Personalizado. Zerar TODOS os números tira a aldeia do rodízio (composição vazia). Editar a composição de uma aldeia completa devolve ela pro rodízio.</div>`;
 
         for (const predio of ORDEM_PREDIOS) {
             const units = unidadesDoPredio(predio).filter(u => mundo.includes(u));
@@ -959,8 +1179,10 @@
         const aplicarPreset = (k) => {
             comp.alvo = { ...PRESETS[k].alvo };
             comp.preset = k;
+            comp.definida = true;               // definir a composição põe a aldeia no rodízio
+            completasNaSessao.delete(vid);      // e devolve uma aldeia completa pro rodízio
             salvar(); renderEditor(); render();
-            log(`Preset ${PRESETS[k].nome} aplicado nesta aldeia. Ajuste os números na grade se quiser.`);
+            log(`Preset ${PRESETS[k].nome} aplicado na aldeia em foco — ela está no rodízio. Ajuste os números na grade se quiser.`);
         };
         document.getElementById('twrec-preset-ataque')?.addEventListener('click', () => aplicarPreset('ataque'));
         document.getElementById('twrec-preset-defesa')?.addEventListener('click', () => aplicarPreset('defesa'));
@@ -968,6 +1190,8 @@
             const u = inp.dataset.comp;
             comp.alvo[u] = Math.max(0, Math.round(parseFloat(inp.value) || 0));
             comp.preset = presetQueCasa(comp.alvo);
+            comp.definida = true;               // número editado = composição definida (aldeia no rodízio)
+            completasNaSessao.delete(vid);      // alvo mudou: se estava completa, volta a ser avaliada
             salvar();
             const lbl = document.getElementById('twrec-preset-nome');
             if (lbl) lbl.textContent = comp.preset === 'personalizado' ? 'Personalizado' : PRESETS[comp.preset].nome;
@@ -985,9 +1209,10 @@
         await carregarCustos();
         montarPainel();
         if (estado.editorAberto) renderEditor();
-        await atualizar('silencioso');
+        await carregarTodas();
+        if (!dadosAldeia) await atualizar('silencioso');
         if (!CUSTOS) log('Não consegui ler os custos oficiais do mundo — o recrutamento fica parado até conseguir.', 'error');
-        log('Painel pronto. Escolha a aldeia, defina a composição e ative o automático (ou use "Recrutar agora").');
+        log('Painel pronto. O rodízio cobre todas as aldeias com composição definida — defina a de cada uma pelo foco + "Composição" e ative o automático (ou use "Recrutar agora").');
         if (estado.auto) { estado.auto = false; ligarAuto(); } // retoma com um ciclo fresco
     })();
 })();
