@@ -1,0 +1,993 @@
+// ==UserScript==
+// @name         TW Lab — Recrutamento Automático
+// @namespace    https://github.com/giovaniguedes/tw-lab
+// @version      1.0.0
+// @downloadURL  https://raw.githubusercontent.com/giovaniguedes/tw-lab/main/scripts/recrutamento-automatico.user.js
+// @updateURL    https://raw.githubusercontent.com/giovaniguedes/tw-lab/main/scripts/recrutamento-automatico.user.js
+// @description  Recrutamento automático por composição-alvo: uma aldeia selecionada, leva proporcional à falta, reserva em % do armazém, custos oficiais do mundo e painel na própria tela. Feito no tw-lab.
+// @match        https://*.tribalwars.com.br/game.php*
+// @grant        none
+// @run-at       document-idle
+// @require      https://raw.githubusercontent.com/giovaniguedes/tw-lab/main/lib/tw-ui-kit.js
+// ==/UserScript==
+
+(function () {
+    'use strict';
+
+    // O UI Kit vem do lib/ do próprio tw-lab (via @require acima). Sem ele, nada feito:
+    // é o tombo que matou o Recruit V12 (kit de URL externa morta) — aqui a URL é do repo.
+    if (typeof TWUI === 'undefined') {
+        console.error('[TW Lab Recrutamento] TWUI Kit não encontrado — confira o @require do lib/tw-ui-kit.js.');
+        return;
+    }
+    const ui = TWUI.create('twrec');
+
+    // ============================================================
+    // UNIDADES E PRÉDIOS (sem paladino e sem nobre — decisão da v1)
+    // ============================================================
+    const UNIDADES = {
+        spear:    { nome: 'Lanceiro',      predio: 'barracks', patterns: ['Lanceiro', 'lanceiro'] },
+        sword:    { nome: 'Espadachim',    predio: 'barracks', patterns: ['Espadachim', 'espadachim'] },
+        axe:      { nome: 'Bárbaro',       predio: 'barracks', patterns: ['Bárbaro', 'bárbaro', 'Barbaro', 'barbaro'] },
+        archer:   { nome: 'Arqueiro',      predio: 'barracks', patterns: ['Arqueiro', 'arqueiro'] },
+        spy:      { nome: 'Explorador',    predio: 'stable',   patterns: ['Explorador', 'explorador'] },
+        light:    { nome: 'Cav. Leve',     predio: 'stable',   patterns: ['Cavalaria leve', 'Cav. Leve'] },
+        marcher:  { nome: 'Cav. Arqueira', predio: 'stable',   patterns: ['Arqueiro a cavalo', 'Cav. Arqueira', 'marcher'] },
+        heavy:    { nome: 'Cav. Pesada',   predio: 'stable',   patterns: ['Cavalaria pesada', 'Cav. Pesada'] },
+        ram:      { nome: 'Aríete',        predio: 'garage',   patterns: ['Aríete', 'ariete', 'Ariete'] },
+        catapult: { nome: 'Catapulta',     predio: 'garage',   patterns: ['Catapulta', 'catapulta'] }
+    };
+    const PREDIOS = { barracks: 'Quartel', stable: 'Estábulo', garage: 'Oficina' };
+    const ORDEM_PREDIOS = ['barracks', 'stable', 'garage'];
+    const REC = ['wood', 'stone', 'iron'];
+    const REC_NOME = { wood: 'madeira', stone: 'argila', iron: 'ferro' };
+
+    // Presets herdados do Recruit V12 — só ponto de partida; o painel sobrescreve tudo.
+    const PRESETS = {
+        ataque: { nome: 'Ataque', alvo: { spear: 0, sword: 0, axe: 6000, archer: 0, spy: 0, light: 3000, marcher: 0, heavy: 0, ram: 300, catapult: 0 } },
+        defesa: { nome: 'Defesa', alvo: { spear: 6000, sword: 6000, axe: 0, archer: 0, spy: 0, light: 0, marcher: 0, heavy: 1200, ram: 0, catapult: 0 } }
+    };
+
+    function unidadesDoPredio(predio) {
+        return Object.keys(UNIDADES).filter(u => UNIDADES[u].predio === predio);
+    }
+    function iconeUnidade(u) {
+        return `https://dsgvo.tribalwars.com.br/graphic/unit/unit_${u}.png`;
+    }
+
+    // ============================================================
+    // ESTADO (por mundo/servidor)
+    // ============================================================
+    const MUNDO = location.host.split('.')[0];
+    const VERSAO = '1.0.0'; // manter igual ao @version do cabeçalho
+    const STORAGE_KEY = 'twlab_recruit_' + MUNDO;
+
+    let estado = {
+        aldeiaId: null,
+        reservaPct: 10,     // % do armazém que NUNCA é gasto (por recurso)
+        folgaPop: 0,        // população a manter livre além do alvo
+        intervaloSeg: 60,   // intervalo base de segurança do automático
+        auto: false,
+        minimizado: false,
+        editorAberto: false,
+        composicoes: {},    // { [aldeiaId]: { preset: 'ataque'|'defesa'|'personalizado', alvo: {unidade: qtd} } }
+        recrutadosSessao: 0,
+        recrutadosTotal: 0,
+        ciclos: 0
+    };
+
+    function salvar() { try { localStorage.setItem(STORAGE_KEY, JSON.stringify(estado)); } catch (e) {} }
+    function carregar() {
+        try {
+            const s = JSON.parse(localStorage.getItem(STORAGE_KEY) || 'null');
+            if (s && typeof s === 'object') estado = Object.assign(estado, s);
+            if (!estado.composicoes || typeof estado.composicoes !== 'object') estado.composicoes = {};
+        } catch (e) {}
+    }
+
+    function getComposicao(villageId) {
+        if (!villageId) return { preset: 'ataque', alvo: { ...PRESETS.ataque.alvo } };
+        if (!estado.composicoes[villageId]) {
+            estado.composicoes[villageId] = { preset: 'ataque', alvo: { ...PRESETS.ataque.alvo } };
+        }
+        return estado.composicoes[villageId];
+    }
+
+    // ============================================================
+    // UTILIDADES
+    // ============================================================
+    const esperar = (ms) => new Promise(r => setTimeout(r, ms));
+    const jitter = (base, pct) => base * (1 + (Math.random() * 2 - 1) * (pct || 0.15));
+    function fmtNum(n) { return (Math.floor(n) || 0).toLocaleString('pt-BR'); }
+    function fmtTempo(seg) {
+        if (!isFinite(seg)) return '—';
+        if (seg <= 0) return 'agora';
+        const m = Math.ceil(seg / 60);
+        if (m < 60) return `~${m} min`;
+        const h = Math.floor(m / 60);
+        return `~${h}h${String(m % 60).padStart(2, '0')}`;
+    }
+    function fmtDuracao(seg) {
+        if (!seg || seg <= 0) return '—';
+        const h = Math.floor(seg / 3600), m = Math.round((seg % 3600) / 60);
+        return h > 0 ? `${h}h${String(m).padStart(2, '0')}` : `${m}min`;
+    }
+    function log(msg, tipo) { ui.log(msg, tipo || 'info'); }
+
+    // Extrai um objeto JS embutido no HTML (mesma técnica do Painel de Construção)
+    function extrairObjeto(source, marcador) {
+        const i = source.indexOf(marcador);
+        if (i === -1) return null;
+        const ini = source.indexOf('{', i + marcador.length);
+        if (ini === -1) return null;
+        let depth = 0, str = false, ch = '', esc = false;
+        for (let j = ini; j < source.length; j++) {
+            const c = source[j];
+            if (esc) { esc = false; continue; }
+            if (c === '\\' && str) { esc = true; continue; }
+            if (!str && (c === '"' || c === "'")) { str = true; ch = c; continue; }
+            if (str && c === ch) { str = false; continue; }
+            if (!str) {
+                if (c === '{') depth++;
+                else if (c === '}') { depth--; if (depth === 0) { try { return JSON.parse(source.substring(ini, j + 1)); } catch (e) { return null; } } }
+            }
+        }
+        return null;
+    }
+
+    // Página de login no lugar da tela do jogo = sessão caiu → parada segura.
+    function ehPaginaLogin(html, url) {
+        if (url && /screen=login|index\.php/.test(url) && !/screen=train|screen=barracks/.test(url)) return true;
+        return /<input[^>]+type="password"/i.test(html || '') || /id="login"/i.test(html || '');
+    }
+
+    // ============================================================
+    // LEITURA DO JOGO
+    // ============================================================
+    let CUSTOS = null; // { unidade: {wood, stone, iron, pop, build_time} } — config oficial do mundo
+
+    async function carregarCustos() {
+        if (CUSTOS) return CUSTOS;
+        try {
+            const res = await fetch('/interface.php?func=get_unit_info', { credentials: 'same-origin' });
+            if (!res.ok) return null;
+            const doc = new DOMParser().parseFromString(await res.text(), 'text/xml');
+            const out = {};
+            doc.querySelectorAll('config > *').forEach(el => {
+                const g = (tag) => { const n = el.querySelector(tag); return n ? (parseFloat(n.textContent) || 0) : 0; };
+                out[el.tagName] = { wood: g('wood'), stone: g('stone'), iron: g('iron'), pop: g('pop'), build_time: g('build_time') };
+            });
+            if (!Object.keys(out).length) return null;
+            CUSTOS = out;
+            return out;
+        } catch (e) { return null; }
+    }
+
+    // Unidades que existem neste mundo (config oficial ∩ unidades treináveis da v1)
+    function unidadesDoMundo() {
+        if (!CUSTOS) return Object.keys(UNIDADES);
+        return Object.keys(UNIDADES).filter(u => CUSTOS[u]);
+    }
+
+    async function minhasAldeias() {
+        try {
+            const res = await fetch('/map/village.txt', { credentials: 'same-origin' });
+            const txt = await res.text();
+            const meuId = window.game_data?.player?.id;
+            return txt.trim().split('\n').map(l => {
+                const [id, name, x, y, player, points] = l.split(',');
+                return { id: parseInt(id), nome: decodeURIComponent((name || '').replace(/\+/g, ' ')), coord: `${x}|${y}`, player: parseInt(player), pontos: parseInt(points) || 0 };
+            }).filter(v => v.player === meuId).sort((a, b) => a.nome.localeCompare(b.nome));
+        } catch (e) { return []; }
+    }
+
+    // Casa uma linha de fila/produção com a unidade: ícone primeiro; senão o nome
+    // mais específico (padrões mais longos primeiro — "Arqueiro a cavalo" antes de "Arqueiro").
+    function unidadeDaLinha(row, candidatas) {
+        const img = row.querySelector('img[src*="unit_"]');
+        if (img) {
+            const m = (img.getAttribute('src') || '').match(/unit_([a-z]+)\.png/);
+            if (m && candidatas.includes(m[1])) return m[1];
+        }
+        const texto = row.textContent || '';
+        const ordenadas = [...candidatas].sort((a, b) =>
+            Math.max(...UNIDADES[b].patterns.map(p => p.length)) - Math.max(...UNIDADES[a].patterns.map(p => p.length)));
+        for (const u of ordenadas) {
+            if (UNIDADES[u].patterns.some(p => texto.includes(p))) return u;
+        }
+        return null;
+    }
+
+    // Lê a aldeia inteira numa requisição só (tela train) — herança do Recruit V12:
+    // população, recursos, tropas na aldeia + produção + fila, com SALDO LÍQUIDO
+    // (dispensa conta negativo). Devolve null em erro de leitura; { sessaoErro } se caiu.
+    async function lerAldeia(villageId) {
+        let res;
+        try {
+            res = await fetch(`/game.php?village=${villageId}&screen=train`, { credentials: 'same-origin' });
+        } catch (e) { return null; }
+        if (!res.ok) return null;
+        const html = await res.text();
+        if (ehPaginaLogin(html, res.url)) return { sessaoErro: true };
+        const doc = new DOMParser().parseFromString(html, 'text/html');
+        const mundo = unidadesDoMundo();
+
+        // Recursos/população/produção: o game_data embutido é o DESTA aldeia
+        const gd = extrairObjeto(html, 'game_data =');
+        const v = (gd && gd.village) ? gd.village : {};
+        const numDoc = (id) => { const el = doc.getElementById(id); return el ? parseInt((el.textContent || '').replace(/\D/g, '')) || 0 : null; };
+        const recursos = {
+            wood: numDoc('wood') ?? Math.floor(v.wood || 0),
+            stone: numDoc('stone') ?? Math.floor(v.stone || 0),
+            iron: numDoc('iron') ?? Math.floor(v.iron || 0),
+            storageMax: numDoc('storage') ?? Math.floor(v.storage_max || 0)
+        };
+        const prodH = {
+            wood: (v.wood_prod || 0) * 3600,
+            stone: (v.stone_prod || 0) * 3600,
+            iron: (v.iron_prod || 0) * 3600
+        };
+        let popAtual = numDoc('pop_current'), popMax = numDoc('pop_max');
+        if (popAtual == null) {
+            const a = doc.getElementById('pop_current_label'), b = doc.getElementById('pop_max_label');
+            if (a && b) { popAtual = parseInt(a.textContent) || 0; popMax = parseInt(b.textContent) || 0; }
+        }
+        if (popAtual == null) { popAtual = Math.floor(v.pop || 0); popMax = Math.floor(v.pop_max || 0); }
+
+        // Tropas: zera tudo e preenche pelo saldo líquido
+        const tropas = {};
+        mundo.forEach(u => tropas[u] = { naAldeia: 0, emProducao: 0, naFila: 0, total: 0 });
+
+        // Na aldeia: linhas da tabela de treino (ícone identifica a unidade;
+        // a contagem é a célula numérica que o V12 lia — com busca de reserva)
+        const linhas = doc.querySelectorAll('tr.row_a, tr.row_b');
+        const vistas = new Set();
+        linhas.forEach(row => {
+            const u = unidadeDaLinha(row, mundo);
+            if (!u || vistas.has(u)) return;
+            vistas.add(u);
+            const cells = row.querySelectorAll('td');
+            let qtd = null;
+            if (cells[2] && /^\s*\d+\s*$/.test(cells[2].textContent || '')) qtd = parseInt(cells[2].textContent) || 0;
+            if (qtd == null) {
+                for (const c of cells) {
+                    const t = (c.textContent || '').trim();
+                    if (/^\d+$/.test(t) && !c.querySelector('input')) { qtd = parseInt(t) || 0; break; }
+                }
+            }
+            if (qtd != null) tropas[u].naAldeia = qtd;
+        });
+
+        // Em produção (tr.lit) e na fila (tr#trainorder_*) — com sinal (dispensa é negativo)
+        const filaFimPorPredio = {}; // timestamp (ms) do fim da fila de cada prédio
+        const agora = Date.now();
+        const somarLinha = (row, campo) => {
+            const u = unidadeDaLinha(row, mundo);
+            if (!u) return;
+            const m = (row.textContent || '').match(/(-?\d+)/);
+            if (m) tropas[u][campo] += parseInt(m[1]) || 0;
+            const et = row.querySelector('[data-endtime]');
+            if (et) {
+                let t = parseInt(et.getAttribute('data-endtime'), 10);
+                if (t && t < 1e11) t = t * 1000;
+                const predio = UNIDADES[u].predio;
+                if (t > agora - 60000 && (!filaFimPorPredio[predio] || t > filaFimPorPredio[predio])) filaFimPorPredio[predio] = t;
+            }
+        };
+        doc.querySelectorAll('tr.lit').forEach(row => somarLinha(row, 'emProducao'));
+        doc.querySelectorAll('tr[id^="trainorder_"]').forEach(row => somarLinha(row, 'naFila'));
+        mundo.forEach(u => { tropas[u].total = tropas[u].naAldeia + tropas[u].emProducao + tropas[u].naFila; });
+
+        // Tempo de fila por prédio: pelo fim real (data-endtime); sem ele, estima
+        // pela soma (fila × tempo base da config do mundo) — é estimativa, marcada com ~
+        const filaSegPorPredio = {};
+        for (const predio of ORDEM_PREDIOS) {
+            if (filaFimPorPredio[predio]) filaSegPorPredio[predio] = Math.max(0, Math.round((filaFimPorPredio[predio] - agora) / 1000));
+            else {
+                let s = 0, tem = false;
+                unidadesDoPredio(predio).forEach(u => {
+                    const f = Math.max(0, (tropas[u]?.naFila || 0) + (tropas[u]?.emProducao || 0));
+                    if (f > 0 && CUSTOS?.[u]) { s += f * CUSTOS[u].build_time; tem = true; }
+                });
+                filaSegPorPredio[predio] = tem ? Math.round(s) : 0;
+            }
+        }
+
+        const info = aldeias.find(a => a.id === villageId);
+        return {
+            id: villageId,
+            nome: info?.nome || v.name || 'Aldeia',
+            coord: info?.coord || v.coord || '',
+            recursos, prodH,
+            popAtual: popAtual || 0, popMax: popMax || 0,
+            popLivre: Math.max(0, (popMax || 0) - (popAtual || 0)),
+            tropas, unidadesMundo: mundo,
+            filaFimPorPredio, filaSegPorPredio
+        };
+    }
+
+    // Tela de um prédio: CSRF + máximo recrutável de cada unidade (o "(N)" do jogo)
+    async function telaPredio(villageId, predio) {
+        let res;
+        try {
+            res = await fetch(`/game.php?village=${villageId}&screen=${predio}`, { credentials: 'same-origin' });
+        } catch (e) { return null; }
+        if (!res.ok) return null;
+        const html = await res.text();
+        if (ehPaginaLogin(html, res.url)) return { sessaoErro: true };
+        const csrf = (html.match(/"csrf":"([a-f0-9]+)"/i) || html.match(/name="h" value="([^"]+)"/) ||
+                      html.match(/[&?]h=([a-f0-9]+)/i) || [])[1] || window.game_data?.csrf || '';
+        const maximos = {};
+        for (const m of html.matchAll(/<a id="([a-z]+)_\d+_a"[^>]*>\((\d+)\)<\/a>/gi)) {
+            maximos[m[1]] = parseInt(m[2]) || 0;
+        }
+        return { csrf, maximos };
+    }
+
+    // Enfileira pelo POST nativo de treino (padrão V7/V12) — nunca por clique simulado.
+    async function treinar(villageId, predio, unidade, qtd, csrf) {
+        if (!csrf) return { ok: false, motivo: 'CSRF não encontrado na tela do prédio' };
+        try {
+            const formData = new URLSearchParams();
+            formData.set(unidade, String(qtd));
+            formData.set('h', csrf);
+            const res = await fetch(`/game.php?village=${villageId}&screen=${predio}&action=train&h=${csrf}`, {
+                method: 'POST', credentials: 'same-origin',
+                headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'X-Requested-With': 'XMLHttpRequest' },
+                body: formData.toString()
+            });
+            const texto = await res.text();
+            if (ehPaginaLogin(texto, res.url)) return { ok: false, sessaoErro: true, motivo: 'sessão caiu' };
+            let json = null; try { json = JSON.parse(texto); } catch (e) {}
+            if (json?.response?.success) return { ok: true };
+            if (json?.response?.error) return { ok: false, motivo: json.response.error };
+            if (json?.error) { const m = Array.isArray(json.error) ? json.error[0] : json.error; return { ok: false, motivo: String(m) }; }
+            // Caixa de erro do próprio jogo: a recusa vem com as palavras dele
+            const caixaErro = texto.match(/<div class="error[^"]*"[^>]*>([\s\S]*?)<\/div>/i);
+            if (caixaErro) {
+                const motivo = caixaErro[1].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim() || 'o jogo recusou';
+                return { ok: false, motivo, filaCheia: /fila|queue/i.test(motivo) };
+            }
+            if (/recursos insuficientes|insufficient resources/i.test(texto)) return { ok: false, motivo: 'recursos insuficientes (o jogo recusou)' };
+            if (texto.includes('train_form') || texto.includes(`name="${unidade}"`)) return { ok: true }; // voltou a tela do prédio: enfileirou
+            return { ok: false, motivo: 'resposta não reconhecida do jogo' };
+        } catch (e) { return { ok: false, motivo: e.message }; }
+    }
+
+    // Contadores ao vivo da aldeia ABERTA na tela (pro vigia — leitura local, sem requisição)
+    function recursosAoVivo() {
+        const v = window.game_data?.village || {};
+        const num = (el) => { const n = document.getElementById(el); return n ? parseInt(n.textContent.replace(/\D/g, '')) || 0 : null; };
+        return {
+            wood: num('wood') ?? Math.floor(v.wood || 0),
+            stone: num('stone') ?? Math.floor(v.stone || 0),
+            iron: num('iron') ?? Math.floor(v.iron || 0),
+            storageMax: num('storage') ?? Math.floor(v.storage_max || 0)
+        };
+    }
+
+    // ============================================================
+    // INTELIGÊNCIA (separada da UI, como o recomendar() do Painel)
+    // ============================================================
+    function custoDe(q) {
+        const c = { wood: 0, stone: 0, iron: 0 };
+        for (const [u, n] of Object.entries(q || {})) {
+            if (!n || !CUSTOS?.[u]) continue;
+            REC.forEach(r => c[r] += CUSTOS[u][r] * n);
+        }
+        return c;
+    }
+    function popDe(q) {
+        return Object.entries(q || {}).reduce((s, [u, n]) => s + (n || 0) * (CUSTOS?.[u]?.pop || 0), 0);
+    }
+
+    // Falta por unidade (alvo − saldo líquido), progresso e conclusão
+    function avaliar(dados, comp) {
+        const faltas = {};
+        let somaAlvo = 0, somaSaldo = 0, completo = true, temAlvo = false;
+        dados.unidadesMundo.forEach(u => {
+            const alvo = Math.max(0, comp.alvo[u] || 0);
+            const saldo = dados.tropas[u]?.total || 0;
+            const falta = Math.max(0, alvo - saldo);
+            faltas[u] = falta;
+            if (alvo > 0) {
+                temAlvo = true;
+                somaAlvo += alvo; somaSaldo += Math.min(saldo, alvo);
+                if (falta > 0) completo = false;
+            }
+        });
+        return {
+            faltas, temAlvo,
+            completo: temAlvo && completo,
+            percentual: somaAlvo > 0 ? Math.floor((somaSaldo / somaAlvo) * 100) : 0
+        };
+    }
+
+    // Uma leva proporcional à falta (ponderada por população — fórmula do V12),
+    // em rodadas: cada rodada distribui a população restante na proporção da falta
+    // que resta e corta pelo recurso restante; as rodadas seguintes gastam a sobra.
+    // Devolve { q, popUsada } sem passar de falta, população nem recurso dados.
+    function levaProporcional(faltas, popDisp, dispRec) {
+        const q = {};
+        faltas.forEach(x => q[x.u] = 0);
+        let popRest = Math.max(0, popDisp);
+        const disp = { ...dispRec };
+        for (let rodada = 0; rodada < 3; rodada++) {
+            const rest = faltas.map(x => ({ u: x.u, falta: x.falta - q[x.u] })).filter(x => x.falta > 0);
+            if (!rest.length || popRest <= 0) break;
+            const W = rest.reduce((s, x) => s + x.falta * (CUSTOS[x.u]?.pop || 1), 0);
+            if (W <= 0) break;
+            const add = {};
+            for (const x of rest) {
+                const pu = CUSTOS[x.u]?.pop || 1;
+                add[x.u] = Math.min(x.falta, Math.floor((popRest * (x.falta * pu / W)) / pu));
+            }
+            // garante ao menos 1 de cada unidade que caiba (o V12 fazia o mesmo)
+            for (const x of rest) {
+                if (add[x.u] > 0) continue;
+                const c = CUSTOS[x.u];
+                if (c && popRest >= c.pop && REC.every(r => disp[r] >= c[r])) add[x.u] = 1;
+            }
+            // corta pelos recursos restantes
+            const custoAdd = custoDe(add);
+            let f = 1;
+            for (const r of REC) if (custoAdd[r] > disp[r]) f = Math.min(f, disp[r] / custoAdd[r]);
+            if (f < 1) for (const u of Object.keys(add)) add[u] = Math.floor(add[u] * f);
+            let somouPop = 0;
+            for (const u of Object.keys(add)) { q[u] += add[u]; somouPop += add[u] * (CUSTOS[u]?.pop || 0); }
+            if (somouPop <= 0) break;
+            popRest -= somouPop;
+            const c2 = custoDe(add);
+            REC.forEach(r => disp[r] -= c2[r]);
+        }
+        return { q, popUsada: Math.max(0, popDisp) - popRest, dispRest: disp };
+    }
+
+    // Calcula a leva de TODOS os prédios com os cofres compartilhados da aldeia:
+    // recursos acima da reserva (% do armazém) e população livre (menos a folga)
+    // são os tetos; cada prédio recebe sua leva proporcional e os cofres são debitados.
+    function calcularLeva(dados, comp, av) {
+        const piso = {};
+        REC.forEach(r => piso[r] = Math.ceil(dados.recursos.storageMax * (estado.reservaPct || 0) / 100));
+        const disp = {};
+        REC.forEach(r => disp[r] = Math.max(0, dados.recursos[r] - piso[r]));
+        let popDisp = Math.max(0, dados.popLivre - (estado.folgaPop || 0));
+
+        const levas = {}; // { predio: { unidade: qtd } }
+        let totalUnidades = 0, cortouRecurso = false, cortouPop = false;
+
+        for (const predio of ORDEM_PREDIOS) {
+            const faltas = unidadesDoPredio(predio)
+                .filter(u => dados.unidadesMundo.includes(u))
+                .map(u => ({ u, falta: av.faltas[u] || 0 }))
+                .filter(x => x.falta > 0);
+            if (!faltas.length) continue;
+            if (popDisp <= 0) { cortouPop = true; continue; }
+            // quanto sairia SEM o corte de recursos (pra saber se o recurso é o gargalo)
+            const semCorte = levaProporcional(faltas, popDisp, { wood: Infinity, stone: Infinity, iron: Infinity });
+            const comCorte = levaProporcional(faltas, popDisp, disp);
+            const qtdSem = Object.values(semCorte.q).reduce((s, n) => s + n, 0);
+            const qtdCom = Object.values(comCorte.q).reduce((s, n) => s + n, 0);
+            if (qtdCom < qtdSem) cortouRecurso = true;
+            if (qtdCom <= 0) continue;
+            levas[predio] = comCorte.q;
+            totalUnidades += qtdCom;
+            popDisp -= comCorte.popUsada;
+            REC.forEach(r => disp[r] = comCorte.dispRest[r]);
+        }
+        if (av.temAlvo && !av.completo && popDisp <= 0 && totalUnidades === 0) cortouPop = true;
+        return { levas, totalUnidades, piso, cortouRecurso, cortouPop };
+    }
+
+    // ETA (segundos) até os recursos cobrirem uma próxima leva de referência
+    // (proporcional, limitada a 200 de população) ACIMA da reserva. Também devolve
+    // os valores absolutos que o vigia local espera ver nos contadores do topo.
+    function etaProximaLeva(dados, comp, av, piso) {
+        const faltasTodas = dados.unidadesMundo
+            .map(u => ({ u, falta: av.faltas[u] || 0 }))
+            .filter(x => x.falta > 0);
+        if (!faltasTodas.length) return { segundos: 0, esperaAlvo: null };
+        const popRef = Math.min(Math.max(0, dados.popLivre - (estado.folgaPop || 0)), 200);
+        if (popRef <= 0) return { segundos: Infinity, esperaAlvo: null };
+        const ref = levaProporcional(faltasTodas, popRef, { wood: Infinity, stone: Infinity, iron: Infinity });
+        const custo = custoDe(ref.q);
+        let segundos = 0;
+        const esperaAlvo = {};
+        for (const r of REC) {
+            esperaAlvo[r] = piso[r] + custo[r];
+            const falta = custo[r] - Math.max(0, dados.recursos[r] - piso[r]);
+            if (falta > 0) {
+                if (dados.prodH[r] <= 0) segundos = Infinity;
+                else if (isFinite(segundos)) segundos = Math.max(segundos, (falta / dados.prodH[r]) * 3600);
+            }
+        }
+        return { segundos, esperaAlvo };
+    }
+
+    // ============================================================
+    // CICLO DE RECRUTAMENTO (manual e automático usam o mesmo motor)
+    // ============================================================
+    let painel = null, aldeias = [], dadosAldeia = null;
+    let cicloRodando = false, timerAuto = null, vigiaTimer = null, esperaAlvo = null;
+
+    function aldeiaSelecionada() { return estado.aldeiaId || window.game_data?.village?.id || null; }
+
+    async function atualizar(motivo) {
+        const vid = aldeiaSelecionada();
+        if (!vid) return null;
+        const d = await lerAldeia(vid);
+        if (!d) { if (motivo !== 'silencioso') log('Não consegui ler a tela de treino desta aldeia.', 'error'); return null; }
+        if (d.sessaoErro) { desligarAuto('sessão caiu — faça login de novo'); log('A sessão caiu. Automático desligado.', 'error'); return null; }
+        dadosAldeia = d;
+        render();
+        return d;
+    }
+
+    // Executa as levas calculadas: por prédio, lê a tela (CSRF + máximos do jogo),
+    // corta a leva pelo máximo do jogo e enfileira unidade a unidade pelo POST nativo.
+    async function executarLevas(dados, comp, av, leva) {
+        let recrutado = 0, filaCheia = false;
+        for (const predio of ORDEM_PREDIOS) {
+            if (abortarCiclo) break;
+            const q0 = leva.levas[predio];
+            if (!q0) continue;
+            const tela = await telaPredio(dados.id, predio);
+            if (!tela) { log(`${PREDIOS[predio]}: não consegui abrir a tela do prédio.`, 'error'); continue; }
+            if (tela.sessaoErro) { desligarAuto('sessão caiu — faça login de novo'); break; }
+            for (const [u, qtdBruta] of Object.entries(q0)) {
+                if (qtdBruta <= 0) continue;
+                if (abortarCiclo) break;
+                const maxJogo = tela.maximos[u];
+                const qtd = maxJogo == null ? 0 : Math.min(qtdBruta, maxJogo);
+                if (qtd <= 0) {
+                    log(`${PREDIOS[predio]}: ${UNIDADES[u].nome} — o jogo não permite recrutar agora (máximo 0).`, 'warning');
+                    continue;
+                }
+                if (qtd < qtdBruta) log(`${PREDIOS[predio]}: leva de ${UNIDADES[u].nome} cortada de ${fmtNum(qtdBruta)} pra ${fmtNum(qtd)} pelo máximo do jogo.`, 'warning');
+                const r = await treinar(dados.id, predio, u, qtd, tela.csrf);
+                if (r.ok) {
+                    recrutado += qtd;
+                    estado.recrutadosSessao += qtd;
+                    estado.recrutadosTotal += qtd;
+                    salvar();
+                    if (dados.tropas[u]) { dados.tropas[u].naFila += qtd; dados.tropas[u].total += qtd; }
+                    log(`${PREDIOS[predio]}: +${fmtNum(qtd)} ${UNIDADES[u].nome} enfileirados.`, 'success');
+                } else {
+                    if (r.sessaoErro) { desligarAuto('sessão caiu — faça login de novo'); return { recrutado, filaCheia }; }
+                    if (r.filaCheia) filaCheia = true;
+                    log(`${PREDIOS[predio]}: ${UNIDADES[u].nome} não entrou — ${r.motivo}.`, 'error');
+                }
+                await esperar(jitter(450, 0.35));
+            }
+        }
+        return { recrutado, filaCheia };
+    }
+
+    let abortarCiclo = false; // ligado pelo botão Parar/desligarAuto: o ciclo em curso para no próximo passo
+
+    // Um ciclo completo: lê, avalia, recruta o que couber e devolve o resumo
+    // (quem chama decide se agenda o próximo — automático — ou para por aqui).
+    async function executarCiclo() {
+        abortarCiclo = false;
+        const vid = aldeiaSelecionada();
+        if (!vid) { log('Nenhuma aldeia selecionada.', 'warning'); return null; }
+        if (!CUSTOS) await carregarCustos();
+        if (!CUSTOS) { log('Não consegui ler os custos oficiais do mundo (get_unit_info).', 'error'); return null; }
+        const dados = await atualizar('silencioso');
+        if (!dados) return null;
+        const comp = getComposicao(vid);
+        const av = avaliar(dados, comp);
+        if (!av.temAlvo) { log('A composição desta aldeia está vazia — abra "Composição" e defina os alvos.', 'warning'); return { completo: false, vazio: true }; }
+        if (av.completo) {
+            log(`Composição completa nesta aldeia (${av.percentual}%). Nada a recrutar.`, 'success');
+            return { completo: true };
+        }
+        const leva = calcularLeva(dados, comp, av);
+        if (leva.totalUnidades <= 0) {
+            const motivos = [];
+            if (leva.cortouPop) motivos.push('população livre acabou (ou ficou só a folga configurada)');
+            if (leva.cortouRecurso) motivos.push(`recursos acima da reserva (${estado.reservaPct}% do armazém) não cobrem nenhuma leva`);
+            log(`Ainda falta tropa, mas a leva não saiu: ${motivos.join('; ') || 'nada recrutável agora'}.`, 'warning');
+            const eta = etaProximaLeva(dados, comp, av, leva.piso);
+            return { completo: false, recrutado: 0, etaSegundos: eta.segundos, esperaAlvo: eta.esperaAlvo, piso: leva.piso };
+        }
+        if (leva.cortouRecurso) log(`Leva cortada pela reserva de ${estado.reservaPct}% do armazém — recrutando só o que passa dela.`, 'warning');
+        const res = await executarLevas(dados, comp, av, leva);
+        estado.ciclos++;
+        salvar();
+        render();
+        const avDepois = avaliar(dados, comp);
+        if (avDepois.completo) {
+            log('Composição completa com esta leva. Trabalho terminado nesta aldeia.', 'success');
+            return { completo: true, recrutado: res.recrutado };
+        }
+        const eta = etaProximaLeva(dados, comp, avDepois, leva.piso);
+        return {
+            completo: false, recrutado: res.recrutado, filaCheia: res.filaCheia,
+            etaSegundos: eta.segundos, esperaAlvo: eta.esperaAlvo,
+            fimFila: fimDaFilaMaisCedo(dados)
+        };
+    }
+
+    function fimDaFilaMaisCedo(dados) {
+        const fins = Object.values(dados.filaFimPorPredio || {}).filter(Boolean);
+        return fins.length ? Math.min(...fins) : null;
+    }
+
+    // ============================================================
+    // MODO AUTOMÁTICO (agendamento pelo relógio + vigia, espelho do Painel)
+    // ============================================================
+    function agendarAuto(info) {
+        if (!estado.auto) return;
+        esperaAlvo = null;
+        let delay, modo;
+        if (info && info.completo) return; // o ciclo já desligou
+        if (info && info.recrutado > 0) { delay = 6000; modo = 'conferir a fila'; }
+        else if (info && info.filaCheia && info.fimFila) { delay = info.fimFila - Date.now() + 4000; modo = 'relógio da fila'; }
+        else if (info && info.etaSegundos && isFinite(info.etaSegundos) && info.etaSegundos > 0) {
+            delay = info.etaSegundos * 1000 + 5000; modo = 'relógio dos recursos';
+            esperaAlvo = info.esperaAlvo || null;
+        } else {
+            delay = Math.max(15, estado.intervaloSeg) * 1000 * (0.7 + Math.random() * 0.6); modo = 'intervalo base';
+        }
+        delay = Math.max(10000, Math.min(delay * (1 + Math.random() * 0.08), 15 * 60 * 1000));
+        const quando = new Date(Date.now() + delay).toLocaleTimeString('pt-BR');
+        ui.updateStat('twrec-stat-prox', quando);
+        const el = document.getElementById('twrec-prox');
+        if (el) el.textContent = `Próxima verificação: ${quando} (${modo})`;
+        if (modo !== 'intervalo base') log(`Próxima verificação às ${quando} (${modo}).`);
+        timerAuto = setTimeout(cicloAuto, delay);
+    }
+
+    async function cicloAuto() {
+        if (!estado.auto || cicloRodando) { if (estado.auto && !cicloRodando) agendarAuto(null); return; }
+        cicloRodando = true;
+        let info = null;
+        try { info = await executarCiclo(); }
+        catch (e) { log('Erro no ciclo automático: ' + e.message, 'error'); }
+        cicloRodando = false;
+        if (info && info.completo && estado.auto) { desligarAuto('composição completa'); return; }
+        agendarAuto(info);
+    }
+
+    // Vigia local (20s): lê só os contadores do topo da aldeia aberta, sem requisição.
+    // Se os recursos da leva em espera completarem antes do despertador (ex.: coleta
+    // que voltou), acorda o ciclo na hora. Só vale se a aldeia aberta é a selecionada.
+    function vigiaTick() {
+        if (!estado.auto || !esperaAlvo) return;
+        if (String(aldeiaSelecionada()) !== String(window.game_data?.village?.id || '')) return;
+        const aoVivo = recursosAoVivo();
+        if (REC.every(r => aoVivo[r] >= (esperaAlvo[r] || 0))) {
+            log('Recursos completaram antes do previsto — verificando agora.', 'success');
+            esperaAlvo = null;
+            if (timerAuto) { clearTimeout(timerAuto); timerAuto = null; }
+            cicloAuto();
+        }
+    }
+    function iniciarVigia() { if (!vigiaTimer) vigiaTimer = setInterval(vigiaTick, 20000); }
+    function pararVigia() { if (vigiaTimer) { clearInterval(vigiaTimer); vigiaTimer = null; } esperaAlvo = null; }
+
+    function ligarAuto() {
+        if (estado.auto) return;
+        estado.auto = true; salvar();
+        pintarBotaoAuto();
+        log('Automático ligado — uma aldeia por vez, leva proporcional, reserva respeitada.', 'success');
+        iniciarVigia();
+        cicloAuto();
+    }
+    function desligarAuto(motivo) {
+        const estava = estado.auto;
+        abortarCiclo = true; // se um ciclo estiver no meio, ele para no próximo passo
+        estado.auto = false; salvar();
+        pararVigia();
+        if (timerAuto) { clearTimeout(timerAuto); timerAuto = null; }
+        pintarBotaoAuto();
+        ui.updateStat('twrec-stat-prox', '—');
+        const el = document.getElementById('twrec-prox');
+        if (el) el.textContent = '';
+        if (estava && motivo) log('Automático desligado: ' + motivo, 'warning');
+    }
+    function pintarBotaoAuto() {
+        const btn = document.getElementById('twrec-btn-auto');
+        if (!btn) return;
+        btn.textContent = estado.auto ? 'Parar automático' : 'Ativar automático';
+        btn.className = 'twrec-btn ' + (estado.auto ? 'twrec-btn-danger' : 'twrec-btn-primary');
+    }
+
+    // ============================================================
+    // PAINEL (componentes do UI Kit dentro de um painel na própria tela)
+    //
+    // O renderApp() do kit apaga o document.body (é o padrão dashboard do V12,
+    // feito pra rodar em aba separada). Aqui o painel vive DENTRO da tela do jogo,
+    // como o Painel de Construção: criamos o #twrec-app à mão, como painel
+    // flutuante, e os componentes do kit (header, configBar, statsStrip, toolbar,
+    // mainLayout, log) são montados dentro dele. Uma folha de adaptação pequena
+    // ajusta o layout de dashboard (100vh, log lateral) pro formato de painel.
+    // ============================================================
+    function injetarAdaptacao() {
+        if (document.getElementById('twrec-panel-style')) return;
+        const st = document.createElement('style');
+        st.id = 'twrec-panel-style';
+        st.textContent = `
+            #twrec-app {
+                position: fixed; top: 90px; right: 12px; width: 640px; max-width: 95vw;
+                height: auto; max-height: 88vh; overflow-y: auto; overflow-x: hidden;
+                border: 1px solid var(--twui-border); border-radius: 10px;
+                box-shadow: 0 8px 30px rgba(0,0,0,.55); z-index: 99999;
+            }
+            #twrec-header { padding: 10px 14px; cursor: move; user-select: none; }
+            #twrec-config-bar { padding: 8px 14px; gap: 14px; }
+            #twrec-stats-strip { padding: 10px 14px; gap: 8px; }
+            .twrec-stat-card { min-width: 120px; padding: 6px 10px; }
+            #twrec-toolbar { padding: 8px 14px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+            #twrec-main { flex-direction: column; overflow: visible; flex: none; }
+            #twrec-content { overflow: visible; flex: none; padding: 10px 14px; }
+            #twrec-log-panel { width: auto; border-left: none; border-top: 1px solid var(--twui-border); max-height: 200px; }
+            #twrec-log-area { max-height: 158px; }
+            .twrec-editor-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 6px; margin: 6px 0 10px; }
+            .twrec-editor-item { display: flex; align-items: center; gap: 6px; background: var(--twui-bg-card); border: 1px solid var(--twui-border); border-radius: 6px; padding: 5px 8px; font-size: 11px; }
+            .twrec-editor-item img { width: 18px; height: 18px; }
+            .twrec-editor-item input { width: 74px; margin-left: auto; background: var(--twui-bg); border: 1px solid var(--twui-border); color: var(--twui-text); border-radius: 4px; padding: 3px 5px; text-align: center; font-size: 11px; }
+        `;
+        document.head.appendChild(st);
+    }
+
+    function montarPainel() {
+        if (painel) return;
+        ui.injectStyles();
+        painel = document.createElement('div');
+        painel.id = 'twrec-app';
+        document.body.appendChild(painel);
+        injetarAdaptacao();
+
+        ui.header('TW Lab — Recrutamento Automático', `v${VERSAO} · ${MUNDO}`,
+            `<button id="twrec-min" class="twrec-btn twrec-btn-ghost twrec-btn-sm" title="Minimizar">${estado.minimizado ? '+' : '−'}</button>`);
+
+        ui.configBar([
+            { label: 'Aldeia', id: 'twrec-cfg-aldeia', type: 'select', value: aldeiaSelecionada(), options: aldeias.map(a => ({ value: a.id, label: `${a.nome} (${a.coord})` })) },
+            { label: 'Reserva', id: 'twrec-cfg-reserva', type: 'number', value: estado.reservaPct, min: 0, max: 90, step: 1, unit: '% do armazém' },
+            { label: 'Folga de população', id: 'twrec-cfg-folga', type: 'number', value: estado.folgaPop, min: 0, step: 1, unit: 'pop' },
+            { label: 'Verificar a cada', id: 'twrec-cfg-intervalo', type: 'number', value: estado.intervaloSeg, min: 15, max: 600, step: 5, unit: 's (base)' }
+        ], (id, val) => {
+            if (id === 'twrec-cfg-aldeia') {
+                estado.aldeiaId = parseInt(val) || null; salvar();
+                log('Aldeia selecionada trocada. Lendo os dados dela...');
+                atualizar();
+            } else if (id === 'twrec-cfg-reserva') {
+                estado.reservaPct = Math.max(0, Math.min(95, Math.round(val) || 0)); salvar();
+                log(`Reserva ajustada pra ${estado.reservaPct}% do armazém (por recurso).`);
+                render();
+            } else if (id === 'twrec-cfg-folga') {
+                estado.folgaPop = Math.max(0, Math.round(val) || 0); salvar();
+                log(`Folga de população: ${fmtNum(estado.folgaPop)}.`);
+                render();
+            } else if (id === 'twrec-cfg-intervalo') {
+                estado.intervaloSeg = Math.max(15, Math.min(600, Math.round(val) || 60)); salvar();
+            }
+        });
+
+        ui.statsStrip([
+            { title: 'População livre', items: [{ icon: '', id: 'twrec-stat-pop' }] },
+            { title: 'Progresso da composição', items: [{ icon: '', id: 'twrec-stat-prog' }] },
+            { title: 'Recrutados (sessão / total)', items: [{ icon: '', id: 'twrec-stat-sessao' }, { icon: '/', id: 'twrec-stat-total' }] },
+            { title: 'Próxima verificação', items: [{ icon: '', id: 'twrec-stat-prox' }] }
+        ]);
+
+        ui.toolbar(
+            ui.btnHTML('twrec-btn-carregar', 'Carregar dados', 'warning') +
+            ui.btnHTML('twrec-btn-auto', 'Ativar automático', 'primary') +
+            ui.btnHTML('twrec-btn-uma-vez', 'Recrutar agora', 'ghost') +
+            ui.btnHTML('twrec-btn-comp', 'Composição', 'ghost') +
+            ui.btnHTML('twrec-btn-reset', 'Reset', 'danger'),
+            `<span id="twrec-prox" style="font-size:11px;"></span>`
+        );
+
+        ui.mainLayout(`
+            <div id="twrec-resumo" style="font-size:12px;margin-bottom:10px;">Carregando...</div>
+            <div id="twrec-editor" style="display:${estado.editorAberto ? 'block' : 'none'};margin-bottom:12px;"></div>
+            <div style="overflow-x:auto;">
+                ${ui.tableHTML(['Unidade', 'Saldo líquido', 'Alvo', 'Falta', 'Progresso'], 'twrec-tbody')}
+            </div>`,
+            'Registro de atividades'
+        );
+
+        // Eventos
+        document.getElementById('twrec-min').addEventListener('click', () => {
+            estado.minimizado = !estado.minimizado; salvar();
+            aplicarMinimizado();
+        });
+        document.getElementById('twrec-btn-carregar').addEventListener('click', async (e) => {
+            ui.btnLoading('twrec-btn-carregar', 'Lendo...');
+            await atualizar();
+            ui.btnRestore('twrec-btn-carregar', 'Carregar dados');
+        });
+        document.getElementById('twrec-btn-auto').addEventListener('click', () => {
+            if (estado.auto) desligarAuto('parado por você');
+            else ligarAuto();
+        });
+        document.getElementById('twrec-btn-uma-vez').addEventListener('click', async () => {
+            if (cicloRodando) { log('Já tem um ciclo rodando — aguarde terminar.', 'warning'); return; }
+            cicloRodando = true;
+            ui.btnLoading('twrec-btn-uma-vez', 'Recrutando...');
+            try { await executarCiclo(); } catch (e) { log('Erro no ciclo manual: ' + e.message, 'error'); }
+            cicloRodando = false;
+            ui.btnRestore('twrec-btn-uma-vez', 'Recrutar agora');
+        });
+        document.getElementById('twrec-btn-comp').addEventListener('click', () => {
+            estado.editorAberto = !estado.editorAberto; salvar();
+            const ed = document.getElementById('twrec-editor');
+            if (ed) ed.style.display = estado.editorAberto ? 'block' : 'none';
+            if (estado.editorAberto) renderEditor();
+        });
+        document.getElementById('twrec-btn-reset').addEventListener('click', () => {
+            if (!confirm('Resetar TODAS as configurações do Recrutamento Automático neste mundo? A página será recarregada.')) return;
+            desligarAuto();
+            localStorage.removeItem(STORAGE_KEY);
+            location.reload();
+        });
+
+        // Arrastar pelo cabeçalho (mesmo padrão do Painel de Construção)
+        const header = document.getElementById('twrec-header');
+        let drag = false, sx, sy, sl, st;
+        header.addEventListener('mousedown', (e) => {
+            if (e.target.id === 'twrec-min') return;
+            drag = true; sx = e.clientX; sy = e.clientY;
+            const r = painel.getBoundingClientRect(); sl = r.left; st = r.top;
+            painel.style.left = sl + 'px'; painel.style.top = st + 'px'; painel.style.right = 'auto';
+            e.preventDefault();
+        });
+        document.addEventListener('mousemove', (e) => {
+            if (!drag) return;
+            painel.style.left = Math.max(0, Math.min(sl + (e.clientX - sx), window.innerWidth - 200)) + 'px';
+            painel.style.top = Math.max(0, Math.min(st + (e.clientY - sy), window.innerHeight - 60)) + 'px';
+        });
+        document.addEventListener('mouseup', () => { drag = false; });
+
+        aplicarMinimizado();
+        pintarBotaoAuto();
+    }
+
+    function aplicarMinimizado() {
+        if (!painel) return;
+        [...painel.children].forEach(filho => {
+            if (filho.id !== 'twrec-header') filho.style.display = estado.minimizado ? 'none' : '';
+        });
+        const btn = document.getElementById('twrec-min');
+        if (btn) btn.textContent = estado.minimizado ? '+' : '−';
+    }
+
+    // ============================================================
+    // RENDER (resumo + tabela por prédio)
+    // ============================================================
+    function render() {
+        if (!painel) return;
+        const vid = aldeiaSelecionada();
+        const resumo = document.getElementById('twrec-resumo');
+        const tbody = document.getElementById('twrec-tbody');
+        if (!dadosAldeia || dadosAldeia.id !== vid) {
+            if (resumo) resumo.innerHTML = 'Sem dados ainda — clique em <b>Carregar dados</b>.';
+            if (tbody) tbody.innerHTML = ui.emptyRowHTML('', 'Nenhum dado carregado', 'Carregue os dados da aldeia selecionada', 5);
+            return;
+        }
+        const d = dadosAldeia;
+        const comp = getComposicao(vid);
+        const av = avaliar(d, comp);
+
+        ui.updateStat('twrec-stat-pop', d.popLivre);
+        ui.updateStat('twrec-stat-prog', av.temAlvo ? av.percentual + '%' : '—');
+        ui.updateStat('twrec-stat-sessao', estado.recrutadosSessao);
+        ui.updateStat('twrec-stat-total', estado.recrutadosTotal);
+
+        const pisoTxt = REC.map(r => `${REC_NOME[r]} ≥ ${fmtNum(Math.ceil(d.recursos.storageMax * (estado.reservaPct || 0) / 100))}`).join(' · ');
+        if (resumo) resumo.innerHTML =
+            `<b>${d.nome}</b> <span style="opacity:.7">(${d.coord})</span> — ` +
+            `Madeira <b>${fmtNum(d.recursos.wood)}</b> · Argila <b>${fmtNum(d.recursos.stone)}</b> · Ferro <b>${fmtNum(d.recursos.iron)}</b> · ` +
+            `Armazém <b>${fmtNum(d.recursos.storageMax)}</b> · Pop <b>${fmtNum(d.popAtual)}/${fmtNum(d.popMax)}</b><br>` +
+            `<span style="opacity:.75">Reserva de ${estado.reservaPct}% intocável: ${pisoTxt}. ` +
+            (av.completo ? '<b>Composição completa.</b>' : av.temAlvo ? `Progresso: <b>${av.percentual}%</b> da composição.` : 'Composição vazia — abra "Composição" e defina os alvos.') + '</span>';
+
+        let html = '';
+        for (const predio of ORDEM_PREDIOS) {
+            const units = unidadesDoPredio(predio).filter(u => d.unidadesMundo.includes(u));
+            if (!units.length) continue;
+            const filaSeg = d.filaSegPorPredio[predio] || 0;
+            const unidadesFalta = units.reduce((s, u) => s + (av.faltas[u] || 0), 0);
+            const statusPredio = units.every(u => (comp.alvo[u] || 0) === 0) ? 'sem alvo'
+                : unidadesFalta === 0 ? 'completo' : 'faltam ' + fmtNum(unidadesFalta);
+            html += `<tr><td colspan="5" style="background:var(--twui-bg-card);font-weight:700;color:var(--twui-green);">
+                        ${PREDIOS[predio]} <span style="font-weight:400;color:var(--twui-text-dim);">· fila ${filaSeg > 0 ? fmtDuracao(filaSeg) : 'vazia'} · ${statusPredio}</span>
+                     </td></tr>`;
+            for (const u of units) {
+                const t = d.tropas[u] || { naAldeia: 0, emProducao: 0, naFila: 0, total: 0 };
+                const alvo = Math.max(0, comp.alvo[u] || 0);
+                const pct = alvo > 0 ? Math.min(100, Math.floor((t.total / alvo) * 100)) : 0;
+                const partes = [`na aldeia ${fmtNum(t.naAldeia)}`];
+                if (t.emProducao !== 0) partes.push(`produção ${t.emProducao > 0 ? '+' : ''}${fmtNum(t.emProducao)}`);
+                if (t.naFila !== 0) partes.push(`fila ${t.naFila > 0 ? '+' : ''}${fmtNum(t.naFila)}`);
+                html += `<tr>
+                    <td><img src="${iconeUnidade(u)}" style="width:18px;height:18px;vertical-align:middle;"> <span class="twrec-village-name">${UNIDADES[u].nome}</span></td>
+                    <td><b>${fmtNum(t.total)}</b> <span style="color:var(--twui-text-dim);font-size:10px;">(${partes.join(' · ')})</span></td>
+                    <td>${fmtNum(alvo)}</td>
+                    <td>${av.faltas[u] > 0 ? fmtNum(av.faltas[u]) : '—'}</td>
+                    <td>${alvo > 0 ? `<div class="twrec-fill-bar"><div class="twrec-fill-inner" style="width:${pct}%;background:var(--twui-green);"></div></div><span style="font-size:10px;">${pct}%</span>` : '<span style="opacity:.6">sem alvo</span>'}</td>
+                </tr>`;
+            }
+        }
+        if (tbody) tbody.innerHTML = html || ui.emptyRowHTML('', 'Nenhuma unidade neste mundo', '', 5);
+    }
+
+    // ============================================================
+    // EDITOR DE COMPOSIÇÃO (grade editável por prédio + presets)
+    // ============================================================
+    function presetQueCasa(alvo) {
+        for (const [k, p] of Object.entries(PRESETS)) {
+            if (Object.keys(UNIDADES).every(u => (alvo[u] || 0) === (p.alvo[u] || 0))) return k;
+        }
+        return 'personalizado';
+    }
+
+    function renderEditor() {
+        const ed = document.getElementById('twrec-editor');
+        if (!ed) return;
+        const vid = aldeiaSelecionada();
+        const comp = getComposicao(vid);
+        const mundo = dadosAldeia?.unidadesMundo || unidadesDoMundo();
+        const nomePreset = comp.preset === 'personalizado' ? 'Personalizado' : (PRESETS[comp.preset]?.nome || 'Personalizado');
+
+        let html = `<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:4px;">
+            <b>Composição-alvo</b>
+            <span style="font-size:11px;opacity:.75">preset atual: <b id="twrec-preset-nome">${nomePreset}</b></span>
+            <button id="twrec-preset-ataque" class="twrec-btn twrec-btn-ghost twrec-btn-sm">Aplicar Ataque</button>
+            <button id="twrec-preset-defesa" class="twrec-btn twrec-btn-ghost twrec-btn-sm">Aplicar Defesa</button>
+        </div>
+        <div style="font-size:11px;opacity:.75;margin-bottom:6px;">Os números são o TOTAL final desejado por unidade (aldeia + produção + fila, pelo saldo líquido). Mudou um número, já salvou — e o preset vira Personalizado.</div>`;
+
+        for (const predio of ORDEM_PREDIOS) {
+            const units = unidadesDoPredio(predio).filter(u => mundo.includes(u));
+            if (!units.length) continue;
+            html += `<div style="font-weight:700;font-size:11px;margin-top:6px;">${PREDIOS[predio]}</div><div class="twrec-editor-grid">`;
+            for (const u of units) {
+                html += `<label class="twrec-editor-item">
+                    <img src="${iconeUnidade(u)}" alt=""> ${UNIDADES[u].nome}
+                    <input type="number" min="0" step="1" value="${Math.max(0, comp.alvo[u] || 0)}" data-comp="${u}">
+                </label>`;
+            }
+            html += `</div>`;
+        }
+        ed.innerHTML = html;
+
+        const aplicarPreset = (k) => {
+            comp.alvo = { ...PRESETS[k].alvo };
+            comp.preset = k;
+            salvar(); renderEditor(); render();
+            log(`Preset ${PRESETS[k].nome} aplicado nesta aldeia. Ajuste os números na grade se quiser.`);
+        };
+        document.getElementById('twrec-preset-ataque')?.addEventListener('click', () => aplicarPreset('ataque'));
+        document.getElementById('twrec-preset-defesa')?.addEventListener('click', () => aplicarPreset('defesa'));
+        ed.querySelectorAll('[data-comp]').forEach(inp => inp.addEventListener('change', () => {
+            const u = inp.dataset.comp;
+            comp.alvo[u] = Math.max(0, Math.round(parseFloat(inp.value) || 0));
+            comp.preset = presetQueCasa(comp.alvo);
+            salvar();
+            const lbl = document.getElementById('twrec-preset-nome');
+            if (lbl) lbl.textContent = comp.preset === 'personalizado' ? 'Personalizado' : PRESETS[comp.preset].nome;
+            render();
+        }));
+    }
+
+    // ============================================================
+    // INÍCIO
+    // ============================================================
+    carregar();
+    (async () => {
+        aldeias = await minhasAldeias();
+        if (!estado.aldeiaId) estado.aldeiaId = window.game_data?.village?.id || aldeias[0]?.id || null;
+        await carregarCustos();
+        montarPainel();
+        if (estado.editorAberto) renderEditor();
+        await atualizar('silencioso');
+        if (!CUSTOS) log('Não consegui ler os custos oficiais do mundo — o recrutamento fica parado até conseguir.', 'error');
+        log('Painel pronto. Escolha a aldeia, defina a composição e ative o automático (ou use "Recrutar agora").');
+        if (estado.auto) { estado.auto = false; ligarAuto(); } // retoma com um ciclo fresco
+    })();
+})();
