@@ -1,10 +1,10 @@
 // ==UserScript==
 // @name         TW Lab — Recrutamento Automático
 // @namespace    https://github.com/giovaniguedes/tw-lab
-// @version      1.1.0
+// @version      1.2.0
 // @downloadURL  https://raw.githubusercontent.com/giovaniguedes/tw-lab/main/scripts/recrutamento-automatico.user.js
 // @updateURL    https://raw.githubusercontent.com/giovaniguedes/tw-lab/main/scripts/recrutamento-automatico.user.js
-// @description  Recrutamento automático por composição-alvo: rodízio por TODAS as aldeias (cada uma com sua composição; completa sai do rodízio), leva proporcional à falta, reserva em % do armazém, custos oficiais do mundo e painel na própria tela. Feito no tw-lab.
+// @description  Recrutamento automático por composição-alvo: rodízio por TODAS as aldeias (cada uma com sua composição; completa sai do rodízio), leva proporcional à falta, reserva em % do armazém, custos oficiais do mundo e painel em guia própria (este script é o carregador: nas telas do jogo ele só mostra o botão "Recrutamento"). Feito no tw-lab.
 // @match        https://*.tribalwars.com.br/game.php*
 // @grant        none
 // @run-at       document-idle
@@ -59,7 +59,7 @@
     // ESTADO (por mundo/servidor)
     // ============================================================
     const MUNDO = location.host.split('.')[0];
-    const VERSAO = '1.1.0'; // manter igual ao @version do cabeçalho
+    const VERSAO = '1.2.0'; // manter igual ao @version do cabeçalho
     const STORAGE_KEY = 'twlab_recruit_' + MUNDO;
 
     let estado = {
@@ -112,6 +112,48 @@
         const c = estado.composicoes[villageId];
         return (c && c.definida) ? c : null;
     }
+
+    // ============================================================
+    // MODO GUIA (v1.2) — o painel vive numa guia própria
+    //
+    // Decisão do Giovani (27/12): nada de painel flutuante por cima do jogo.
+    // Este userscript é o CARREGADOR, com dois modos:
+    //  - nas telas normais do jogo, ele só injeta o botão discreto
+    //    "Recrutamento" (floatBtn do kit), que abre a guia do painel;
+    //  - na guia do painel, ele monta o dashboard completo e roda o motor.
+    //
+    // MECANISMO DA GUIA (marcador): a guia do painel é uma aba do próprio
+    // domínio do jogo cuja URL carrega o parâmetro `twrecruit=dashboard`
+    // (ex.: /game.php?village=123&twrecruit=dashboard). É o mecanismo mais
+    // robusto disponível aqui porque:
+    //  - parâmetro de query sobrevive a reload (F5) — a guia volta como painel;
+    //  - o @match do script (game.php*) cobre a URL, então o carregador roda
+    //    nela e intercepta o marcador ANTES de montar qualquer coisa do jogo;
+    //  - hash (#) seria frágil: o jogo o ignora/reescreve em algumas telas, e
+    //    um caminho próprio (/painel) cairia fora do @match e do servidor.
+    // O parâmetro é próprio (twrecruit=dashboard) pra não colidir com os
+    // parâmetros do jogo (village, screen, mode...) nem com os de outros
+    // scripts do lab.
+    // O screen/mode da URL original NÃO são carregados pra guia: a guia não é
+    // uma tela do jogo, é o dashboard — só o village (aldeia em foco) vai junto.
+    // ============================================================
+    function ehGuiaPainel(href) {
+        href = href || location.href;
+        return /[?&]twrecruit=dashboard(?:&|#|$)/.test(href);
+    }
+
+    // Monta a URL da guia do painel a partir da URL atual: mesmo domínio e
+    // mesmo game.php, só com o village em foco e o marcador — o resto
+    // (screen, mode, action...) fica pra trás de propósito.
+    function urlPainel(href, villageId) {
+        const u = new URL(href || location.href);
+        const params = new URLSearchParams();
+        if (villageId) params.set('village', villageId);
+        params.set('twrecruit', 'dashboard');
+        return u.origin + u.pathname + '?' + params.toString();
+    }
+
+    const MODO_GUIA = ehGuiaPainel();
 
     // ============================================================
     // UTILIDADES
@@ -374,17 +416,10 @@
         } catch (e) { return { ok: false, motivo: e.message }; }
     }
 
-    // Contadores ao vivo da aldeia ABERTA na tela (pro vigia — leitura local, sem requisição)
-    function recursosAoVivo() {
-        const v = window.game_data?.village || {};
-        const num = (el) => { const n = document.getElementById(el); return n ? parseInt(n.textContent.replace(/\D/g, '')) || 0 : null; };
-        return {
-            wood: num('wood') ?? Math.floor(v.wood || 0),
-            stone: num('stone') ?? Math.floor(v.stone || 0),
-            iron: num('iron') ?? Math.floor(v.iron || 0),
-            storageMax: num('storage') ?? Math.floor(v.storage_max || 0)
-        };
-    }
+    // (Na v1.0/v1.1 existia aqui um recursosAoVivo() que lia os contadores do
+    // topo da aldeia aberta pro vigia. Na v1.2 o painel mora na guia própria,
+    // onde esses contadores não existem — o vigia lê a aldeia por requisição;
+    // ver a adaptação em vigiaTick(), na seção do modo automático.)
 
     // ============================================================
     // INTELIGÊNCIA (separada da UI, como o recomendar() do Painel)
@@ -533,7 +568,8 @@
     // Rodízio: resumo da última leitura de cada aldeia (pra tabela do painel),
     // conjunto das aldeias que já bateram a composição nesta sessão (ficam FORA
     // do rodízio até a composição mudar ou a página recarregar) e os recursos
-    // que o vigia local espera ver na aldeia aberta pra acordar mais cedo.
+    // que o vigia espera ver na aldeia do despertar mais próximo pra acordar
+    // o rodízio mais cedo.
     const resumoAldeias = {};          // { [aldeiaId]: { percentual, completo, semComp, vazia, popLivre, status } }
     const completasNaSessao = new Set();
     let esperaAlvos = {};              // { [aldeiaId]: { wood, stone, iron } }
@@ -688,6 +724,7 @@
         let menorEta = Infinity, fimFilaCedo = null, algumaFilaCheia = false;
         const puladas = [], vazias = [];
         esperaAlvos = {};
+        vigiaAldeiaId = null; // o vigia (v1.2) acompanha a dona do menor ETA deste passe
 
         for (const a of aldeias) {
             if (abortarCiclo) break;
@@ -738,7 +775,7 @@
                         if (!fimFilaCedo || info.fimFila < fimFilaCedo) fimFilaCedo = info.fimFila;
                     }
                     if (isFinite(info.etaSegundos) && info.etaSegundos > 0) {
-                        menorEta = Math.min(menorEta, info.etaSegundos);
+                        if (info.etaSegundos < menorEta) { menorEta = info.etaSegundos; vigiaAldeiaId = a.id; }
                         if (info.esperaAlvo) esperaAlvos[a.id] = info.esperaAlvo;
                     } else if (info.etaSegundos === 0) menorEta = 0;
                 }
@@ -785,8 +822,8 @@
         else if (info && info.filaCheia && info.fimFila) { delay = info.fimFila - Date.now() + 4000; modo = 'relógio da fila'; }
         else if (info && isFinite(info.etaSegundos) && info.etaSegundos > 0) {
             // info.etaSegundos já é o MENOR ETA entre as aldeias ativas do rodízio:
-            // o despertador é o mais cedo de todas (os recursos-alvo de cada aldeia
-            // ficam em esperaAlvos, pro vigia local acordar ainda mais cedo).
+            // o despertador é o mais cedo de todas (e o vigia acompanha justamente
+            // essa aldeia, lendo os recursos dela por requisição a cada 20s).
             delay = info.etaSegundos * 1000 + 5000; modo = 'relógio dos recursos';
         } else {
             delay = Math.max(15, estado.intervaloSeg) * 1000 * (0.7 + Math.random() * 0.6); modo = 'intervalo base';
@@ -812,26 +849,42 @@
         agendarAuto(info);
     }
 
-    // Vigia local (20s): lê só os contadores do topo da aldeia aberta, sem requisição.
-    // Se os recursos da leva em espera DA ALDEIA ABERTA completarem antes do
-    // despertador (ex.: coleta que voltou), acorda o rodízio na hora. As demais
-    // aldeias seguem pelo relógio — o vigia só enxerga a aldeia aberta na tela.
-    function vigiaTick() {
-        if (!estado.auto) return;
-        const vidAberta = window.game_data?.village?.id;
-        if (vidAberta == null) return;
-        const alvo = esperaAlvos[vidAberta];
+    // Vigia (20s) — ADAPTADO NA v1.2. A FUNÇÃO é a mesma de sempre: acordar o
+    // rodízio antes do despertador quando os recursos da leva em espera
+    // completarem (ex.: coleta que voltou). O que mudou foi a FONTE DE LEITURA:
+    // na v1.0/v1.1 o painel flutuava sobre a tela do jogo e o vigia lia os
+    // contadores do topo da aldeia aberta, sem requisição; na guia própria
+    // esses contadores NÃO existem. Agora, a cada 20s, o vigia faz UMA leitura
+    // leve (a mesma tela train do lerAldeia) só da aldeia com o despertar mais
+    // próximo — a dona do menor ETA do último passe, registrada em
+    // vigiaAldeiaId — e compara os recursos dela com o alvo em esperaAlvos.
+    // As demais aldeias seguem acordando pelo relógio (agendarAuto).
+    let vigiaAldeiaId = null;  // aldeia do despertar mais próximo (alvo do vigia)
+    let vigiaEmCurso = false;  // trava: uma leitura leve por vez
+
+    async function vigiaTick() {
+        if (!estado.auto || vigiaEmCurso) return;
+        const vid = vigiaAldeiaId;
+        if (vid == null) return;
+        const alvo = esperaAlvos[vid];
         if (!alvo) return;
-        const aoVivo = recursosAoVivo();
-        if (REC.every(r => aoVivo[r] >= (alvo[r] || 0))) {
-            log('Recursos da aldeia aberta completaram antes do previsto — verificando agora.', 'success');
-            delete esperaAlvos[vidAberta];
-            if (timerAuto) { clearTimeout(timerAuto); timerAuto = null; }
-            cicloAuto();
-        }
+        vigiaEmCurso = true;
+        try {
+            const dados = await lerAldeia(vid);
+            if (!estado.auto) return; // desligou no meio da leitura: não acorda nada
+            if (!dados) return;       // leitura falhou: o relógio resolve no horário marcado
+            if (dados.sessaoErro) { desligarAuto('sessão caiu — faça login de novo'); log('A sessão caiu. Automático desligado.', 'error'); return; }
+            if (REC.every(r => dados.recursos[r] >= (alvo[r] || 0))) {
+                log('Recursos completaram antes do previsto — verificando agora.', 'success');
+                delete esperaAlvos[vid];
+                vigiaAldeiaId = null;
+                if (timerAuto) { clearTimeout(timerAuto); timerAuto = null; }
+                cicloAuto();
+            }
+        } finally { vigiaEmCurso = false; }
     }
     function iniciarVigia() { if (!vigiaTimer) vigiaTimer = setInterval(vigiaTick, 20000); }
-    function pararVigia() { if (vigiaTimer) { clearInterval(vigiaTimer); vigiaTimer = null; } esperaAlvos = {}; }
+    function pararVigia() { if (vigiaTimer) { clearInterval(vigiaTimer); vigiaTimer = null; } esperaAlvos = {}; vigiaAldeiaId = null; }
 
     function ligarAuto() {
         if (estado.auto) return;
@@ -861,35 +914,24 @@
     }
 
     // ============================================================
-    // PAINEL (componentes do UI Kit dentro de um painel na própria tela)
+    // GUIA DO PAINEL (v1.2) — lançador nas telas do jogo + dashboard na guia
     //
-    // O renderApp() do kit apaga o document.body (é o padrão dashboard do V12,
-    // feito pra rodar em aba separada). Aqui o painel vive DENTRO da tela do jogo,
-    // como o Painel de Construção: criamos o #twrec-app à mão, como painel
-    // flutuante, e os componentes do kit (header, configBar, statsStrip, toolbar,
-    // mainLayout, log) são montados dentro dele. Uma folha de adaptação pequena
-    // ajusta o layout de dashboard (100vh, log lateral) pro formato de painel.
+    // Nas telas do jogo, o carregador injeta só o botão "Recrutamento"
+    // (floatBtn do kit, padrão visual do UI Kit, sem emoji). Na guia do
+    // painel (URL com o marcador — ver MODO GUIA), o dashboard é montado no
+    // MODO NATIVO do kit: renderApp() apaga o document.body e os componentes
+    // (header, configBar, statsStrip, toolbar, mainLayout com log lateral)
+    // ocupam a tela cheia — era pra isso que o renderApp existia (é o padrão
+    // dashboard do V12). A folha de adaptação do painel flutuante da v1.0/v1.1
+    // (posição fixa, arrastar, log embaixo) SUMIU: sobra só o mínimo que o CSS
+    // nativo do kit não cobre — respiro do conteúdo e a grade do editor.
     // ============================================================
-    function injetarAdaptacao() {
-        if (document.getElementById('twrec-panel-style')) return;
+    function injetarEstilosDashboard() {
+        if (document.getElementById('twrec-dash-style')) return;
         const st = document.createElement('style');
-        st.id = 'twrec-panel-style';
+        st.id = 'twrec-dash-style';
         st.textContent = `
-            #twrec-app {
-                position: fixed; top: 90px; right: 12px; width: 640px; max-width: 95vw;
-                height: auto; max-height: 88vh; overflow-y: auto; overflow-x: hidden;
-                border: 1px solid var(--twui-border); border-radius: 10px;
-                box-shadow: 0 8px 30px rgba(0,0,0,.55); z-index: 99999;
-            }
-            #twrec-header { padding: 10px 14px; cursor: move; user-select: none; }
-            #twrec-config-bar { padding: 8px 14px; gap: 14px; }
-            #twrec-stats-strip { padding: 10px 14px; gap: 8px; }
-            .twrec-stat-card { min-width: 120px; padding: 6px 10px; }
-            #twrec-toolbar { padding: 8px 14px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-            #twrec-main { flex-direction: column; overflow: visible; flex: none; }
-            #twrec-content { overflow: visible; flex: none; padding: 10px 14px; }
-            #twrec-log-panel { width: auto; border-left: none; border-top: 1px solid var(--twui-border); max-height: 200px; }
-            #twrec-log-area { max-height: 158px; }
+            #twrec-content { padding: 12px 16px; }
             .twrec-editor-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 6px; margin: 6px 0 10px; }
             .twrec-editor-item { display: flex; align-items: center; gap: 6px; background: var(--twui-bg-card); border: 1px solid var(--twui-border); border-radius: 6px; padding: 5px 8px; font-size: 11px; }
             .twrec-editor-item img { width: 18px; height: 18px; }
@@ -898,16 +940,26 @@
         document.head.appendChild(st);
     }
 
-    function montarPainel() {
+    // Modo jogo: só o botão lançador. Um clique abre (ou foca) a guia do
+    // painel — window.open com nome fixo reaproveita a mesma guia.
+    function montarBotaoLancador() {
+        ui.injectStyles();
+        ui.floatBtn('Recrutamento', () => {
+            const vid = window.game_data?.village?.id || estado.aldeiaId || null;
+            window.open(urlPainel(location.href, vid), 'TWLabRecrutamento');
+        });
+    }
+
+    // Modo guia: o dashboard completo, no modo nativo do kit.
+    function montarDashboard() {
         if (painel) return;
         ui.injectStyles();
-        painel = document.createElement('div');
-        painel.id = 'twrec-app';
-        document.body.appendChild(painel);
-        injetarAdaptacao();
+        ui.renderApp(); // apaga o body da tela do jogo e cria o #twrec-app em tela cheia
+        painel = ui.app();
+        injetarEstilosDashboard();
+        document.title = `Recrutamento Automático · v${VERSAO} · ${MUNDO}`;
 
-        ui.header('TW Lab — Recrutamento Automático', `v${VERSAO} · ${MUNDO}`,
-            `<button id="twrec-min" class="twrec-btn twrec-btn-ghost twrec-btn-sm" title="Minimizar">${estado.minimizado ? '+' : '−'}</button>`);
+        ui.header('TW Lab — Recrutamento Automático', `v${VERSAO} · ${MUNDO}`);
 
         ui.configBar([
             { label: 'Aldeia (foco)', id: 'twrec-cfg-aldeia', type: 'select', value: aldeiaSelecionada(), options: aldeias.map(a => ({ value: a.id, label: `${a.nome} (${a.coord})` })) },
@@ -964,10 +1016,6 @@
         );
 
         // Eventos
-        document.getElementById('twrec-min').addEventListener('click', () => {
-            estado.minimizado = !estado.minimizado; salvar();
-            aplicarMinimizado();
-        });
         document.getElementById('twrec-btn-carregar').addEventListener('click', async (e) => {
             ui.btnLoading('twrec-btn-carregar', 'Lendo...');
             await carregarTodas();
@@ -998,34 +1046,7 @@
             location.reload();
         });
 
-        // Arrastar pelo cabeçalho (mesmo padrão do Painel de Construção)
-        const header = document.getElementById('twrec-header');
-        let drag = false, sx, sy, sl, st;
-        header.addEventListener('mousedown', (e) => {
-            if (e.target.id === 'twrec-min') return;
-            drag = true; sx = e.clientX; sy = e.clientY;
-            const r = painel.getBoundingClientRect(); sl = r.left; st = r.top;
-            painel.style.left = sl + 'px'; painel.style.top = st + 'px'; painel.style.right = 'auto';
-            e.preventDefault();
-        });
-        document.addEventListener('mousemove', (e) => {
-            if (!drag) return;
-            painel.style.left = Math.max(0, Math.min(sl + (e.clientX - sx), window.innerWidth - 200)) + 'px';
-            painel.style.top = Math.max(0, Math.min(st + (e.clientY - sy), window.innerHeight - 60)) + 'px';
-        });
-        document.addEventListener('mouseup', () => { drag = false; });
-
-        aplicarMinimizado();
         pintarBotaoAuto();
-    }
-
-    function aplicarMinimizado() {
-        if (!painel) return;
-        [...painel.children].forEach(filho => {
-            if (filho.id !== 'twrec-header') filho.style.display = estado.minimizado ? 'none' : '';
-        });
-        const btn = document.getElementById('twrec-min');
-        if (btn) btn.textContent = estado.minimizado ? '+' : '−';
     }
 
     // ============================================================
@@ -1200,19 +1221,33 @@
     }
 
     // ============================================================
-    // INÍCIO
+    // INÍCIO (o carregador: dois modos — ver a seção MODO GUIA)
     // ============================================================
     carregar();
-    (async () => {
-        aldeias = await minhasAldeias();
-        if (!estado.aldeiaId) estado.aldeiaId = window.game_data?.village?.id || aldeias[0]?.id || null;
-        await carregarCustos();
-        montarPainel();
-        if (estado.editorAberto) renderEditor();
-        await carregarTodas();
-        if (!dadosAldeia) await atualizar('silencioso');
-        if (!CUSTOS) log('Não consegui ler os custos oficiais do mundo — o recrutamento fica parado até conseguir.', 'error');
-        log('Painel pronto. O rodízio cobre todas as aldeias com composição definida — defina a de cada uma pelo foco + "Composição" e ative o automático (ou use "Recrutar agora").');
-        if (estado.auto) { estado.auto = false; ligarAuto(); } // retoma com um ciclo fresco
-    })();
+    if (!MODO_GUIA) {
+        // Tela normal do jogo: só o botão "Recrutamento" que abre a guia.
+        // Nada de leitura, motor ou painel aqui — o trabalho é todo da guia.
+        // (Se o automático ficou ligado, ele NÃO retoma nesta tela: retoma
+        // quando a guia do painel abrir/recarregar, que é onde o motor roda.)
+        montarBotaoLancador();
+    } else {
+        // Guia do painel: a página por baixo é o game.php padrão (que traz o
+        // game_data, como no dashboard do V12) — o renderApp troca o corpo
+        // dela pelo dashboard e o motor roda aqui dentro. Mantenha a guia
+        // aberta: fechou a guia, parou o motor.
+        (async () => {
+            aldeias = await minhasAldeias();
+            const focoUrl = new URLSearchParams(location.search).get('village');
+            if (focoUrl) estado.aldeiaId = parseInt(focoUrl) || estado.aldeiaId;
+            if (!estado.aldeiaId) estado.aldeiaId = window.game_data?.village?.id || aldeias[0]?.id || null;
+            await carregarCustos();
+            montarDashboard();
+            if (estado.editorAberto) renderEditor();
+            await carregarTodas();
+            if (!dadosAldeia) await atualizar('silencioso');
+            if (!CUSTOS) log('Não consegui ler os custos oficiais do mundo — o recrutamento fica parado até conseguir.', 'error');
+            log('Painel pronto (guia própria). O rodízio cobre todas as aldeias com composição definida — defina a de cada uma pelo foco + "Composição" e ative o automático (ou use "Recrutar agora"). Mantenha esta guia aberta: é aqui que o motor roda.');
+            if (estado.auto) { estado.auto = false; ligarAuto(); } // retoma com um ciclo fresco
+        })();
+    }
 })();
