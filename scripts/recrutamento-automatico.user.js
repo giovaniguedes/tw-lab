@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TW Lab — Recrutamento Automático
 // @namespace    https://github.com/giovaniguedes/tw-lab
-// @version      1.2.0
+// @version      1.2.1
 // @downloadURL  https://raw.githubusercontent.com/giovaniguedes/tw-lab/main/scripts/recrutamento-automatico.user.js
 // @updateURL    https://raw.githubusercontent.com/giovaniguedes/tw-lab/main/scripts/recrutamento-automatico.user.js
 // @description  Recrutamento automático por composição-alvo: rodízio por TODAS as aldeias (cada uma com sua composição; completa sai do rodízio), leva proporcional à falta, reserva em % do armazém, custos oficiais do mundo e painel em guia própria (este script é o carregador: nas telas do jogo ele só mostra o botão "Recrutamento"). Feito no tw-lab.
@@ -59,7 +59,7 @@
     // ESTADO (por mundo/servidor)
     // ============================================================
     const MUNDO = location.host.split('.')[0];
-    const VERSAO = '1.2.0'; // manter igual ao @version do cabeçalho
+    const VERSAO = '1.2.1'; // manter igual ao @version do cabeçalho
     const STORAGE_KEY = 'twlab_recruit_' + MUNDO;
 
     let estado = {
@@ -140,6 +140,16 @@
     function ehGuiaPainel(href) {
         href = href || location.href;
         return /[?&]twrecruit=dashboard(?:&|#|$)/.test(href);
+    }
+
+    // Guarda simétrica (v1.2.1): a guia do dashboard do Painel de
+    // Construção (marcador `twbuild=dashboard`) não é uma tela do jogo —
+    // é a casa do outro painel. Sem esta guarda, o carregador injetaria o
+    // botão "Recrutamento" por cima do dashboard dele (e o Construtor tem
+    // a mesma guarda ao contrário: na guia daqui ele não injeta o dele).
+    function ehGuiaConstrutor(href) {
+        href = href || location.href;
+        return /[?&]twbuild=dashboard(?:&|#|$)/.test(href);
     }
 
     // Monta a URL da guia do painel a partir da URL atual: mesmo domínio e
@@ -1229,7 +1239,9 @@
         // Nada de leitura, motor ou painel aqui — o trabalho é todo da guia.
         // (Se o automático ficou ligado, ele NÃO retoma nesta tela: retoma
         // quando a guia do painel abrir/recarregar, que é onde o motor roda.)
-        montarBotaoLancador();
+        // Exceção (v1.2.1): na guia do Construtor (twbuild=dashboard) o
+        // lançador NÃO entra — lá só mora o dashboard dele.
+        if (!ehGuiaConstrutor()) montarBotaoLancador();
     } else {
         // Guia do painel: a página por baixo é o game.php padrão (que traz o
         // game_data, como no dashboard do V12) — o renderApp troca o corpo

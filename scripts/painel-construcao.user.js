@@ -1,17 +1,26 @@
 // ==UserScript==
 // @name         TW Lab — Painel de Construção Inteligente
 // @namespace    https://github.com/giovaniguedes/tw-lab
-// @version      1.3.0
+// @version      1.4.0
 // @downloadURL  https://raw.githubusercontent.com/giovaniguedes/tw-lab/main/scripts/painel-construcao.user.js
 // @updateURL    https://raw.githubusercontent.com/giovaniguedes/tw-lab/main/scripts/painel-construcao.user.js
-// @description  Painel interativo de construção: custos, tempo até poder pagar, sugestão da próxima obra, guardiões de fazenda/armazém e modo automático seguro. Feito no tw-lab.
+// @description  Painel de construção inteligente: custos, tempo até poder pagar, sugestão da próxima obra, guardiões de fazenda/armazém e modo automático seguro — em guia própria (este script é o carregador: nas telas do jogo ele só mostra o botão "Construção"). Feito no tw-lab.
 // @match        https://*.tribalwars.com.br/game.php*
 // @grant        none
 // @run-at       document-idle
+// @require      https://raw.githubusercontent.com/giovaniguedes/tw-lab/main/lib/tw-ui-kit.js
 // ==/UserScript==
 
 (function () {
     'use strict';
+
+    // O UI Kit vem do lib/ do próprio tw-lab (via @require acima). Sem ele, nada feito:
+    // é o tombo que matou o Recruit V12 (kit de URL externa morta) — aqui a URL é do repo.
+    if (typeof TWUI === 'undefined') {
+        console.error('[TW Lab Construção] TWUI Kit não encontrado — confira o @require do lib/tw-ui-kit.js.');
+        return;
+    }
+    const ui = TWUI.create('twbuild');
 
     // ============================================================
     // EDIFÍCIOS
@@ -65,7 +74,7 @@
     // ESTADO (por mundo/servidor)
     // ============================================================
     const MUNDO = location.host.split('.')[0];
-    const VERSAO = '1.3.0'; // manter igual ao @version do cabeçalho
+    const VERSAO = '1.4.0'; // manter igual ao @version do cabeçalho
     const STORAGE_KEY = 'twlab_builder_' + MUNDO;
     const SLOTS_FILA = 2; // fila padrão sem premium; o jogo recusa além disso e o painel trata o erro
 
@@ -75,7 +84,7 @@
         alvos: alvosPadrao(),
         auto: false,
         intervaloSeg: 30,
-        minimizado: false,
+        minimizado: false, // legado do painel flutuante (≤v1.3): sem uso na guia — mantido só pela persistência
         aldeiaId: null
     };
 
@@ -88,6 +97,55 @@
         // garante que ids novos entrem na ordem
         IDS.forEach(id => { if (!estado.ordem.includes(id)) estado.ordem.push(id); if (estado.alvos[id] == null) estado.alvos[id] = alvosPadrao()[id]; });
     }
+
+    // ============================================================
+    // MODO GUIA (v1.4) — o painel vive numa guia própria
+    //
+    // Decisão do Giovani (27/12): nada de painel flutuante por cima do jogo.
+    // Este userscript é o CARREGADOR, com dois modos:
+    //  - nas telas normais do jogo, ele só injeta o botão discreto
+    //    "Construção" (floatBtn do kit), que abre a guia do painel;
+    //  - na guia do painel, ele monta o dashboard completo e roda o motor.
+    //
+    // MECANISMO DA GUIA (marcador): a guia do painel é uma aba do próprio
+    // domínio do jogo cuja URL carrega o parâmetro `twbuild=dashboard`
+    // (ex.: /game.php?village=123&twbuild=dashboard). É o mecanismo mais
+    // robusto disponível aqui porque:
+    //  - parâmetro de query sobrevive a reload (F5) — a guia volta como painel;
+    //  - o @match do script (game.php*) cobre a URL, então o carregador roda
+    //    nela e intercepta o marcador ANTES de montar qualquer coisa do jogo;
+    //  - hash (#) seria frágil: o jogo o ignora/reescreve em algumas telas, e
+    //    um caminho próprio (/painel) cairia fora do @match e do servidor.
+    // O parâmetro é próprio (twbuild=dashboard) pra não colidir com os
+    // parâmetros do jogo (village, screen, mode...) nem com o marcador do
+    // Recrutamento (twrecruit=dashboard) e outros scripts do lab.
+    // O screen/mode da URL original NÃO são carregados pra guia: a guia não é
+    // uma tela do jogo, é o dashboard — só o village (aldeia em foco) vai junto.
+    // ============================================================
+    function ehGuiaPainel(href) {
+        href = href || location.href;
+        return /[?&]twbuild=dashboard(?:&|#|$)/.test(href);
+    }
+
+    // A guia de OUTRO painel do lab (hoje: o Recrutamento) não é tela do jogo:
+    // o lançador não se injeta nela, pra um dashboard não flutuar sobre o outro.
+    function ehGuiaDeOutroPainel(href) {
+        href = href || location.href;
+        return /[?&]twrecruit=dashboard(?:&|#|$)/.test(href);
+    }
+
+    // Monta a URL da guia do painel a partir da URL atual: mesmo domínio e
+    // mesmo game.php, só com o village em foco e o marcador — o resto
+    // (screen, mode, action...) fica pra trás de propósito.
+    function urlPainel(href, villageId) {
+        const u = new URL(href || location.href);
+        const params = new URLSearchParams();
+        if (villageId) params.set('village', villageId);
+        params.set('twbuild', 'dashboard');
+        return u.origin + u.pathname + '?' + params.toString();
+    }
+
+    const MODO_GUIA = ehGuiaPainel();
 
     // ============================================================
     // LEITURA DO JOGO (mesma base comprovada dos scripts antigos)
@@ -112,15 +170,46 @@
         return null;
     }
 
+    // Página de login no lugar da tela do jogo = sessão caiu → parada segura.
+    function ehPaginaLogin(html, url) {
+        if (url && /screen=login|index\.php/.test(url) && !/screen=main/.test(url)) return true;
+        return /<input[^>]+type="password"/i.test(html || '') || /id="login"/i.test(html || '');
+    }
+
     async function fetchAldeia(villageId) {
         const res = await fetch(`/game.php?village=${villageId}&screen=main`, { credentials: 'same-origin' });
         if (!res.ok) return null;
         const html = await res.text();
+        if (ehPaginaLogin(html, res.url)) return { sessaoErro: true };
         const buildings = extrairObjeto(html, 'BuildingMain.buildings = ');
         if (!buildings) return null;
         const oc = html.match(/BuildingMain\.order_count\s*=\s*(\d+)/);
         const up = html.match(/upgrade_building_link\s*=\s*'([^']+)'/);
-        return { buildings, orderCount: oc ? parseInt(oc[1]) : 0, upgradeLink: up ? up[1] : null, fimFila: extrairFimFila(html) };
+        return { buildings, orderCount: oc ? parseInt(oc[1]) : 0, upgradeLink: up ? up[1] : null, fimFila: extrairFimFila(html), recursos: extrairRecursos(html) };
+    }
+
+    // Recursos/produção DESTA aldeia, lidos da própria página buscada (v1.4):
+    // os contadores do topo e o game_data embutido na tela principal são os da
+    // aldeia pedida. É a fonte que substitui os contadores da página aberta —
+    // na guia própria não há página do jogo por trás do painel.
+    function extrairRecursos(html) {
+        const doc = new DOMParser().parseFromString(html, 'text/html');
+        const numDoc = (id) => { const el = doc.getElementById(id); return el ? parseInt((el.textContent || '').replace(/\D/g, '')) || 0 : null; };
+        const gd = extrairObjeto(html, 'game_data =');
+        const v = (gd && gd.village) ? gd.village : {};
+        return {
+            wood: numDoc('wood') ?? Math.floor(v.wood || 0),
+            stone: numDoc('stone') ?? Math.floor(v.stone || 0),
+            iron: numDoc('iron') ?? Math.floor(v.iron || 0),
+            pop: numDoc('pop_current') ?? Math.floor(v.pop || 0),
+            popMax: numDoc('pop_max') ?? Math.floor(v.pop_max || 0),
+            storageMax: numDoc('storage') ?? Math.floor(v.storage_max || 0),
+            prodH: { // game_data traz produção por segundo
+                wood: (v.wood_prod || 0) * 3600,
+                stone: (v.stone_prod || 0) * 3600,
+                iron: (v.iron_prod || 0) * 3600
+            }
+        };
     }
 
     // Lê o relógio da fila: o instante em que a primeira ordem termina (libera vaga).
@@ -174,16 +263,21 @@
     // ============================================================
     // INTELIGÊNCIA
     // ============================================================
+    // Recursos da aldeia selecionada: na v1.4 eles vêm da última leitura por
+    // requisição (fetchAldeia → dados.recursos), porque na guia própria não
+    // existem os contadores do topo da tela do jogo que a v1.3 lia do DOM.
+    // Sem leitura ainda, cai pros valores do game_data da página (a guia
+    // carrega o game.php da aldeia em foco por baixo do dashboard).
     function recursosAtuais() {
+        if (dados && dados.recursos) return dados.recursos;
         const v = window.game_data?.village || {};
-        const num = (el) => { const n = document.getElementById(el); return n ? parseInt(n.textContent.replace(/\D/g, '')) || 0 : null; };
         return {
-            wood: num('wood') ?? Math.floor(v.wood || 0),
-            stone: num('stone') ?? Math.floor(v.stone || 0),
-            iron: num('iron') ?? Math.floor(v.iron || 0),
-            pop: num('pop_current') ?? Math.floor(v.pop || 0),
-            popMax: num('pop_max') ?? Math.floor(v.pop_max || 0),
-            storageMax: num('storage') ?? Math.floor(v.storage_max || 0),
+            wood: Math.floor(v.wood || 0),
+            stone: Math.floor(v.stone || 0),
+            iron: Math.floor(v.iron || 0),
+            pop: Math.floor(v.pop || 0),
+            popMax: Math.floor(v.pop_max || 0),
+            storageMax: Math.floor(v.storage_max || 0),
             prodH: { // game_data traz produção por segundo
                 wood: (v.wood_prod || 0) * 3600,
                 stone: (v.stone_prod || 0) * 3600,
@@ -362,18 +456,19 @@
     // ============================================================
     // PAINEL
     // ============================================================
-    const COR = { bg: '#171310', card: '#211a15', linha: '#3a2f26', texto: '#e8ded2', dim: '#a2937f', acento: '#e67e22', verde: '#4caf6d', vermelho: '#e05b4b', amarelo: '#d9a441' };
+    // As cores do painel são as variáveis do UI Kit (v1.4): as linhas da lista
+    // e os selos seguem com o HTML/inline styles de sempre — só a fonte da cor
+    // mudou, do hex próprio da v1.3 pros tokens do kit.
+    const COR = { bg: 'var(--twui-bg)', card: 'var(--twui-bg-card)', linha: 'var(--twui-border)', texto: 'var(--twui-text)', dim: 'var(--twui-text-dim)', acento: 'var(--twui-orange-light)', verde: 'var(--twui-green)', vermelho: 'var(--twui-red)', amarelo: 'var(--twui-yellow)' };
     let painel = null, dados = null, aldeias = [], timerAuto = null, construindoAgora = false;
-    let esperaAlvo = null, vigiaTimer = null; // vigia de recursos (v1.3.0)
+    let esperaAlvo = null, vigiaTimer = null; // vigia de recursos (v1.3.0; leitura adaptada na v1.4)
 
+    // Log do painel: na guia, quem desenha é o painel de log do UI Kit
+    // (mainLayout). A assinatura log(msg, cor) é a de sempre — as cores do
+    // painel viram os tipos do kit (verde=success, vermelho=error, amarelo=warning).
     function log(msg, cor) {
-        const el = document.getElementById('twlab-log');
-        if (!el) return;
-        const t = new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
-        const div = document.createElement('div');
-        div.innerHTML = `<span style="color:${COR.dim}">${t}</span> <span style="color:${cor || COR.texto}">${msg}</span>`;
-        el.prepend(div);
-        while (el.children.length > 30) el.removeChild(el.lastChild);
+        const tipo = cor === COR.verde ? 'success' : cor === COR.vermelho ? 'error' : cor === COR.amarelo ? 'warning' : 'info';
+        ui.log(msg, tipo);
     }
 
     function aldeiaAtualId() {
@@ -385,6 +480,7 @@
         if (!vid) return;
         const d = await fetchAldeia(vid);
         if (!d) { log('Não consegui ler a tela de construção desta aldeia.', COR.vermelho); return; }
+        if (d.sessaoErro) { dados = null; desligarAuto('sessão caiu — faça login de novo'); log('A sessão caiu. Automático desligado.', COR.vermelho); return; }
         dados = d;
         render();
     }
@@ -406,20 +502,21 @@
     function render() {
         if (!painel || !dados) return;
         const vid = aldeiaAtualId();
-        const ehAtual = vid === window.game_data?.village?.id;
+        // Na guia (v1.4), os recursos são os da leitura por requisição da aldeia
+        // selecionada (fetchAldeia): tendo leitura, valem ETA, guardiões e o
+        // cheque de população — como na v1.3 eles valiam pra aldeia aberta na tela.
+        const recOk = !!(dados && dados.recursos);
         const rec = recursosAtuais();
         const { buildings, orderCount } = dados;
         const info = aldeias.find(a => a.id === vid) || { nome: window.game_data?.village?.name || 'Aldeia', coord: window.game_data?.village?.coord || '' };
 
-        document.getElementById('twlab-aldeia-nome').textContent = `${info.nome} (${info.coord})`;
-        document.getElementById('twlab-recursos').innerHTML = ehAtual
-            ? `Madeira <b>${fmtNum(rec.wood)}</b> · Argila <b>${fmtNum(rec.stone)}</b> · Ferro <b>${fmtNum(rec.iron)}</b> · Armazém <b>${fmtNum(rec.storageMax)}</b> · Pop <b>${fmtNum(rec.pop)}/${fmtNum(rec.popMax)}</b>`
-            : 'Recursos ao vivo só aparecem na aldeia aberta na tela — troquei a leitura pra aldeia selecionada.';
-        document.getElementById('twlab-fila').textContent = `Fila: ${orderCount}/${SLOTS_FILA} ${orderCount >= SLOTS_FILA ? '(cheia)' : ''}`;
+        document.getElementById('twbuild-aldeia-nome').textContent = `${info.nome} (${info.coord})`;
+        document.getElementById('twbuild-recursos').innerHTML = `Madeira <b>${fmtNum(rec.wood)}</b> · Argila <b>${fmtNum(rec.stone)}</b> · Ferro <b>${fmtNum(rec.iron)}</b> · Armazém <b>${fmtNum(rec.storageMax)}</b> · Pop <b>${fmtNum(rec.pop)}/${fmtNum(rec.popMax)}</b>`;
+        ui.updateStat('twbuild-stat-fila', `${orderCount}/${SLOTS_FILA}${orderCount >= SLOTS_FILA ? ' (cheia)' : ''}`);
 
         // Recomendação
-        const recBox = document.getElementById('twlab-recomendacao');
-        const sugestao = orderCount < SLOTS_FILA ? recomendar(buildings, rec, ehAtual) : null;
+        const recBox = document.getElementById('twbuild-recomendacao');
+        const sugestao = orderCount < SLOTS_FILA ? recomendar(buildings, rec, recOk) : null;
         if (orderCount >= SLOTS_FILA) {
             recBox.innerHTML = `<b style="color:${COR.amarelo}">Fila cheia.</b> <span style="color:${COR.dim}">Quando uma obra terminar, a próxima sugestão aparece aqui.</span>`;
         } else if (sugestao) {
@@ -431,12 +528,12 @@
         }
 
         // Lista de edifícios na ordem de prioridade
-        const lista = document.getElementById('twlab-lista');
+        const lista = document.getElementById('twbuild-lista');
         lista.innerHTML = '';
         estado.ordem.forEach((id, idx) => {
             const b = buildings[id];
             if (!b && !EDIFICIOS[id]) return;
-            const av = avaliar(b, rec, ehAtual);
+            const av = avaliar(b, rec, recOk);
             if (av.estado === 'ausente') return; // mundo sem esse edifício: nem mostra
             if (av.estado === 'pre_requisito') {
                 const f = faltantes(buildings, id);
@@ -512,7 +609,8 @@
         }
         delay = Math.max(10000, Math.min(delay * (1 + Math.random() * 0.08), 15 * 60 * 1000));
         const quando = new Date(Date.now() + delay).toLocaleTimeString('pt-BR');
-        const prox = document.getElementById('twlab-prox');
+        ui.updateStat('twbuild-stat-prox', quando);
+        const prox = document.getElementById('twbuild-prox');
         if (prox) prox.textContent = `Próxima verificação: ${quando} (${modo})`;
         if (modo !== 'intervalo base') log(`Próxima verificação às ${quando} (${modo}).`);
         timerAuto = setTimeout(cicloAuto, delay);
@@ -524,33 +622,57 @@
             await atualizar();
             if (dados) {
                 const rec = recursosAtuais();
-                const ehAtual = aldeiaAtualId() === window.game_data?.village?.id;
-                sug = recomendar(dados.buildings, rec, ehAtual);
+                const recOk = !!(dados && dados.recursos);
+                sug = recomendar(dados.buildings, rec, recOk);
                 if (dados.orderCount < SLOTS_FILA && sug && !sug.esperar) { await acaoConstruir(sug.id); construiu = true; }
             }
         } catch (e) { log('Erro no ciclo automático: ' + e.message, COR.vermelho); }
         agendarAuto(sug, construiu);
     }
-    // Vigia de recursos (v1.3.0): leitura LOCAL dos contadores do topo da
-    // página a cada 20s, sem chamar o servidor. Se o custo da obra em espera
-    // completar antes do despertador (ex.: coleta que voltou), acorda o ciclo.
-    function vigiaRecursosTick() {
-        if (!estado.auto || !esperaAlvo) return;
-        if (String(aldeiaAtualId()) !== String(estado.aldeiaId)) return; // contadores são da aldeia aberta na tela
-        const rec = recursosAtuais();
-        if (rec.wood >= esperaAlvo.wood && rec.stone >= esperaAlvo.stone && rec.iron >= esperaAlvo.iron) {
-            log('Recursos completaram antes do previsto — verificando agora.', COR.verde);
-            esperaAlvo = null;
-            if (timerAuto) { clearTimeout(timerAuto); timerAuto = null; }
-            cicloAuto();
-        }
+    // Vigia de recursos — ADAPTADO NA v1.4. A FUNÇÃO é a mesma da v1.3.0:
+    // acordar o ciclo antes do despertador quando o custo da obra em espera
+    // completar (ex.: coleta que voltou). O que mudou foi a FONTE DE LEITURA:
+    // na v1.3.0 o painel flutuava sobre a tela do jogo e o vigia lia os
+    // contadores do topo da aldeia aberta, sem requisição; na guia própria
+    // esses contadores NÃO existem. Agora, a cada 20s, o vigia faz UMA leitura
+    // leve por requisição (a mesma tela principal do fetchAldeia) da aldeia
+    // selecionada e compara os recursos dela com o custo em esperaAlvo.
+    // Leitura que falhar não acorda nada (o relógio resolve no horário), e
+    // sessão caída nessa leitura desliga o automático — mesma adaptação do
+    // Recrutamento v1.2.0.
+    let vigiaEmCurso = false; // trava: uma leitura leve por vez
+    async function vigiaRecursosTick() {
+        if (!estado.auto || !esperaAlvo || vigiaEmCurso) return;
+        const vid = aldeiaAtualId();
+        if (!vid) return;
+        vigiaEmCurso = true;
+        try {
+            const d = await fetchAldeia(vid);
+            if (!estado.auto || !esperaAlvo) return; // desligou/zerou no meio da leitura: não acorda nada
+            if (!d) return;                          // leitura falhou: o relógio resolve no horário marcado
+            if (d.sessaoErro) { desligarAuto('sessão caiu — faça login de novo'); return; }
+            const rec = d.recursos;
+            if (rec && rec.wood >= esperaAlvo.wood && rec.stone >= esperaAlvo.stone && rec.iron >= esperaAlvo.iron) {
+                log('Recursos completaram antes do previsto — verificando agora.', COR.verde);
+                esperaAlvo = null;
+                if (timerAuto) { clearTimeout(timerAuto); timerAuto = null; }
+                cicloAuto();
+            }
+        } finally { vigiaEmCurso = false; }
     }
     function iniciarVigia() { if (!vigiaTimer) vigiaTimer = setInterval(vigiaRecursosTick, 20000); }
     function pararVigia() { if (vigiaTimer) { clearInterval(vigiaTimer); vigiaTimer = null; } esperaAlvo = null; }
+    function pintarBotaoAuto() {
+        const btn = document.getElementById('twbuild-btn-auto');
+        if (btn) {
+            btn.textContent = estado.auto ? 'Parar automático' : 'Ativar automático';
+            btn.className = 'twbuild-btn ' + (estado.auto ? 'twbuild-btn-danger' : 'twbuild-btn-primary');
+        }
+        ui.updateStat('twbuild-stat-auto', estado.auto ? 'Ligado' : 'Desligado');
+    }
     function ligarAuto() {
         estado.auto = true; salvar();
-        const btn = document.getElementById('twlab-auto');
-        if (btn) { btn.textContent = 'Auto: LIGADO'; btn.style.background = COR.verde; }
+        pintarBotaoAuto();
         log('Modo automático ligado — seguindo a ordem de prioridade.', COR.verde);
         iniciarVigia();
         cicloAuto();
@@ -559,134 +681,137 @@
         estado.auto = false; salvar();
         pararVigia();
         if (timerAuto) { clearTimeout(timerAuto); timerAuto = null; }
-        const btn = document.getElementById('twlab-auto');
-        if (btn) { btn.textContent = 'Auto: desligado'; btn.style.background = COR.card; }
-        const prox = document.getElementById('twlab-prox');
+        pintarBotaoAuto();
+        ui.updateStat('twbuild-stat-prox', '—');
+        const prox = document.getElementById('twbuild-prox');
         if (prox) prox.textContent = '';
         if (motivo) log('Automático desligado: ' + motivo, COR.amarelo);
     }
 
     // ============================================================
-    // MONTAGEM DO PAINEL
+    // GUIA DO PAINEL (v1.4) — lançador nas telas do jogo + dashboard na guia
+    //
+    // Nas telas do jogo, o carregador injeta só o botão "Construção"
+    // (floatBtn do kit, padrão visual do UI Kit, sem emoji). Na guia do
+    // painel (URL com o marcador — ver MODO GUIA), o dashboard é montado no
+    // MODO NATIVO do kit: renderApp() apaga o document.body e os componentes
+    // (header, configBar, statsStrip, toolbar, mainLayout com log lateral)
+    // ocupam a tela cheia — era pra isso que o renderApp existia (é o padrão
+    // dashboard do V12, o mesmo do Recrutamento v1.2). A montagem antiga do
+    // painel flutuante (posição fixa, arrastar, minimizar, CSS próprio de
+    // rolagem) SUMIU: sobra só o mínimo que o CSS nativo do kit não cobre —
+    // o respiro do conteúdo. As linhas da lista de edifícios seguem com o
+    // HTML de sempre, agora coloridas pelas variáveis do kit (ver COR).
     // ============================================================
-    function criarPainel() {
+    function injetarEstilosDashboard() {
+        if (document.getElementById('twbuild-dash-style')) return;
+        const st = document.createElement('style');
+        st.id = 'twbuild-dash-style';
+        st.textContent = `
+            #twbuild-content { padding: 12px 16px; }
+        `;
+        document.head.appendChild(st);
+    }
+
+    // Modo jogo: só o botão lançador. Um clique abre (ou foca) a guia do
+    // painel — window.open com nome fixo reaproveita a mesma guia.
+    // O top 48 empilha o botão abaixo do "Recrutamento" do script irmão
+    // (que usa o padrão de 10px do kit) quando os dois estão instalados.
+    function montarBotaoLancador() {
+        ui.injectStyles();
+        ui.floatBtn('Construção', () => {
+            const vid = window.game_data?.village?.id || estado.aldeiaId || null;
+            window.open(urlPainel(location.href, vid), 'TWLabConstrucao');
+        }, { top: 48 });
+    }
+
+    // Modo guia: o dashboard completo, no modo nativo do kit.
+    function montarDashboard() {
         if (painel) return;
-        painel = document.createElement('div');
-        painel.id = 'twlab-painel';
-        painel.style.cssText = `position:fixed;top:90px;right:12px;width:330px;max-height:86vh;overflow-y:auto;background:${COR.bg};border:1px solid ${COR.acento};border-radius:12px;z-index:99999;color:${COR.texto};font-family:'Segoe UI',Arial,sans-serif;font-size:12px;box-shadow:0 8px 30px rgba(0,0,0,.5);`;
-        painel.innerHTML = `
-            <div id="twlab-header" style="background:${COR.card};padding:10px 12px;border-radius:11px 11px 0 0;display:flex;align-items:center;gap:8px;cursor:move;border-bottom:1px solid ${COR.linha};user-select:none;">
-                <span style="font-weight:bold;color:${COR.acento};font-size:13px;flex:1;">TW Lab — Construção <span style="font-size:11px;">v${VERSAO}</span></span>
-                <span style="font-size:10px;color:${COR.dim}">${MUNDO}</span>
-                <button id="twlab-min" style="background:${COR.bg};border:1px solid ${COR.linha};color:${COR.texto};width:24px;height:24px;border-radius:6px;cursor:pointer;">${estado.minimizado ? '+' : '−'}</button>
-            </div>
-            <div id="twlab-body" style="padding:12px;display:${estado.minimizado ? 'none' : 'flex'};flex-direction:column;gap:10px;">
-                <div>
-                    <div id="twlab-aldeia-nome" style="font-weight:bold;font-size:13px;">Aldeia</div>
-                    <div id="twlab-recursos" style="font-size:11px;color:${COR.dim};margin-top:2px;">carregando...</div>
-                    <div style="display:flex;gap:6px;margin-top:6px;align-items:center;">
-                        <span id="twlab-fila" style="font-size:11px;color:${COR.dim};flex:1;">Fila: —</span>
-                        <button id="twlab-atualizar" style="background:${COR.card};border:1px solid ${COR.linha};color:${COR.texto};border-radius:6px;padding:4px 10px;cursor:pointer;">Atualizar</button>
-                    </div>
-                    <select id="twlab-aldeia-sel" style="width:100%;margin-top:6px;background:${COR.bg};border:1px solid ${COR.linha};color:${COR.texto};border-radius:6px;padding:5px;font-size:11px;"></select>
-                </div>
-                <div id="twlab-recomendacao" style="background:${COR.card};border:1px solid ${COR.linha};border-radius:8px;padding:9px;font-size:12px;">...</div>
-                <div style="display:flex;gap:6px;align-items:center;">
-                    <select id="twlab-estrategia" style="flex:1;background:${COR.bg};border:1px solid ${COR.linha};color:${COR.texto};border-radius:6px;padding:6px;font-size:11px;">
-                        ${Object.entries(ESTRATEGIAS).map(([k, e]) => `<option value="${k}" ${k === estado.estrategia ? 'selected' : ''}>${e.nome}</option>`).join('')}
-                    </select>
-                    <button id="twlab-auto" style="border:1px solid ${COR.linha};border-radius:6px;padding:6px 10px;cursor:pointer;font-size:11px;font-weight:bold;background:${estado.auto ? COR.verde : COR.card};color:${estado.auto ? '#000' : COR.texto};">Auto: ${estado.auto ? 'LIGADO' : 'desligado'}</button>
-                </div>
-                <div style="display:flex;gap:6px;align-items:center;font-size:11px;color:${COR.dim};">
-                    <span>Verificar a cada</span>
-                    <input id="twlab-intervalo" type="number" value="${estado.intervaloSeg}" min="15" max="600" style="width:56px;background:${COR.bg};border:1px solid ${COR.linha};color:${COR.texto};border-radius:4px;text-align:center;padding:3px;">
-                    <span>segundos (base)</span>
-                </div>
-                <div id="twlab-prox" style="font-size:11px;color:${COR.dim};min-height:13px;"></div>
-                <div id="twlab-lista" style="display:flex;flex-direction:column;gap:6px;"></div>
-                <div>
-                    <div style="font-size:10px;color:${COR.dim};text-transform:uppercase;letter-spacing:.5px;margin-bottom:4px;">Registro</div>
-                    <div id="twlab-log" style="background:${COR.card};border:1px solid ${COR.linha};border-radius:6px;padding:7px;font-size:10px;max-height:110px;overflow-y:auto;display:flex;flex-direction:column;gap:2px;"></div>
-                </div>
-            </div>`;
-        document.body.appendChild(painel);
+        ui.injectStyles();
+        ui.renderApp(); // apaga o body da tela do jogo e cria o #twbuild-app em tela cheia
+        painel = ui.app();
+        injetarEstilosDashboard();
+        document.title = `Painel de Construção Inteligente · v${VERSAO} · ${MUNDO}`;
 
-        // Barra de rolagem fina e personalizada (painel e registro)
-        if (!document.getElementById('twlab-scrollbar-style')) {
-            const st = document.createElement('style');
-            st.id = 'twlab-scrollbar-style';
-            st.textContent = `
-                #twlab-painel { overflow-x: hidden; }
-                #twlab-painel * { box-sizing: border-box; }
-                #twlab-painel, #twlab-log { scrollbar-width: thin; scrollbar-color: ${COR.acento} ${COR.bg}; }
-                #twlab-painel::-webkit-scrollbar, #twlab-log::-webkit-scrollbar { width: 6px; height: 6px; }
-                #twlab-painel::-webkit-scrollbar-track, #twlab-log::-webkit-scrollbar-track { background: ${COR.bg}; border-radius: 3px; }
-                #twlab-painel::-webkit-scrollbar-thumb, #twlab-log::-webkit-scrollbar-thumb { background: ${COR.linha}; border-radius: 3px; }
-                #twlab-painel::-webkit-scrollbar-thumb:hover, #twlab-log::-webkit-scrollbar-thumb:hover { background: ${COR.acento}; }
-                #twlab-painel::-webkit-scrollbar-corner, #twlab-log::-webkit-scrollbar-corner { background: transparent; }
-            `;
-            document.head.appendChild(st);
-        }
+        ui.header('TW Lab — Painel de Construção Inteligente', `v${VERSAO} · ${MUNDO}`);
 
-        document.getElementById('twlab-min').addEventListener('click', () => {
-            estado.minimizado = !estado.minimizado; salvar();
-            document.getElementById('twlab-body').style.display = estado.minimizado ? 'none' : 'flex';
-            document.getElementById('twlab-min').textContent = estado.minimizado ? '+' : '−';
-        });
-        document.getElementById('twlab-atualizar').addEventListener('click', atualizar);
-        document.getElementById('twlab-auto').addEventListener('click', () => estado.auto ? desligarAuto() : ligarAuto());
-        document.getElementById('twlab-intervalo').addEventListener('change', (e) => {
-            estado.intervaloSeg = Math.max(15, Math.min(600, parseInt(e.target.value) || 30)); salvar();
-        });
-        document.getElementById('twlab-estrategia').addEventListener('change', (e) => {
-            const est = ESTRATEGIAS[e.target.value];
-            if (!est) return;
-            estado.estrategia = e.target.value;
-            estado.ordem = [...est.ordem];
-            IDS.forEach(id => { if (!estado.ordem.includes(id)) estado.ordem.push(id); });
-            Object.assign(estado.alvos, est.alvos || {});
-            salvar(); render();
-            log(`Estratégia aplicada: ${est.nome}`);
-        });
-        document.getElementById('twlab-aldeia-sel').addEventListener('change', (e) => {
-            estado.aldeiaId = parseInt(e.target.value) || null; salvar(); atualizar();
+        ui.configBar([
+            { label: 'Aldeia', id: 'twbuild-cfg-aldeia', type: 'select', value: aldeiaAtualId(), options: aldeias.map(a => ({ value: a.id, label: `${a.nome} (${a.coord}) — ${fmtNum(a.pontos)} pts` })) },
+            { label: 'Estratégia', id: 'twbuild-cfg-estrategia', type: 'select', value: estado.estrategia, options: Object.entries(ESTRATEGIAS).map(([k, e]) => ({ value: k, label: e.nome })) },
+            { label: 'Verificar a cada', id: 'twbuild-cfg-intervalo', type: 'number', value: estado.intervaloSeg, min: 15, max: 600, step: 1, unit: 'segundos (base)' }
+        ], (id, val) => {
+            if (id === 'twbuild-cfg-aldeia') {
+                estado.aldeiaId = parseInt(val) || null; salvar(); atualizar();
+            } else if (id === 'twbuild-cfg-estrategia') {
+                const est = ESTRATEGIAS[val];
+                if (!est) return;
+                estado.estrategia = val;
+                estado.ordem = [...est.ordem];
+                IDS.forEach(x => { if (!estado.ordem.includes(x)) estado.ordem.push(x); });
+                Object.assign(estado.alvos, est.alvos || {});
+                salvar(); render();
+                log(`Estratégia aplicada: ${est.nome}`);
+            } else if (id === 'twbuild-cfg-intervalo') {
+                estado.intervaloSeg = Math.max(15, Math.min(600, Math.round(val) || 30)); salvar();
+            }
         });
 
-        // arrastar o painel
-        const header = document.getElementById('twlab-header');
-        let drag = false, sx, sy, sl, st;
-        header.addEventListener('mousedown', (e) => {
-            if (e.target.id === 'twlab-min') return;
-            drag = true; sx = e.clientX; sy = e.clientY;
-            const r = painel.getBoundingClientRect(); sl = r.left; st = r.top;
-            painel.style.left = sl + 'px'; painel.style.top = st + 'px'; painel.style.right = 'auto';
-            e.preventDefault();
-        });
-        document.addEventListener('mousemove', (e) => {
-            if (!drag) return;
-            painel.style.left = Math.max(0, Math.min(sl + (e.clientX - sx), window.innerWidth - 340)) + 'px';
-            painel.style.top = Math.max(0, Math.min(st + (e.clientY - sy), window.innerHeight - 60)) + 'px';
-        });
-        document.addEventListener('mouseup', () => { drag = false; });
+        ui.statsStrip([
+            { title: 'Fila de construção', items: [{ icon: '', id: 'twbuild-stat-fila' }] },
+            { title: 'Automático', items: [{ icon: '', id: 'twbuild-stat-auto' }] },
+            { title: 'Próxima verificação', items: [{ icon: '', id: 'twbuild-stat-prox' }] }
+        ]);
+
+        ui.toolbar(
+            ui.btnHTML('twbuild-btn-atualizar', 'Atualizar', 'warning') +
+            ui.btnHTML('twbuild-btn-auto', 'Ativar automático', 'primary'),
+            `<span id="twbuild-prox" style="font-size:11px;"></span>`
+        );
+
+        ui.mainLayout(`
+            <div id="twbuild-aldeia-nome" style="font-weight:bold;font-size:14px;">Aldeia</div>
+            <div id="twbuild-recursos" style="font-size:11px;color:var(--twui-text-dim);margin:2px 0 10px;">carregando...</div>
+            <div id="twbuild-recomendacao" style="background:var(--twui-bg-card);border:1px solid var(--twui-border);border-radius:8px;padding:9px;font-size:12px;margin-bottom:12px;">...</div>
+            <div id="twbuild-lista" style="display:flex;flex-direction:column;gap:6px;"></div>`,
+            'Registro de atividades'
+        );
+
+        // Eventos
+        document.getElementById('twbuild-btn-atualizar').addEventListener('click', atualizar);
+        document.getElementById('twbuild-btn-auto').addEventListener('click', () => estado.auto ? desligarAuto() : ligarAuto());
+
+        pintarBotaoAuto();
     }
 
     // ============================================================
-    // INÍCIO
+    // INÍCIO (o carregador: dois modos — ver a seção MODO GUIA)
     // ============================================================
     carregar();
-    criarPainel();
-    (async () => {
-        aldeias = await minhasAldeias();
-        const sel = document.getElementById('twlab-aldeia-sel');
-        if (sel) {
-            sel.innerHTML = aldeias.map(a => `<option value="${a.id}">${a.nome} (${a.coord}) — ${fmtNum(a.pontos)} pts</option>`).join('');
-            const atual = aldeiaAtualId();
-            if (atual) sel.value = atual;
-            if (!estado.aldeiaId && window.game_data?.village?.id) { estado.aldeiaId = window.game_data.village.id; salvar(); }
-        }
-        await carregarFatores();
-        await atualizar();
-        log('Painel pronto. Escolha a estratégia ou construa manualmente pelos botões.');
-        if (estado.auto) ligarAuto();
-    })();
+    if (!MODO_GUIA) {
+        // Tela normal do jogo: só o botão "Construção" que abre a guia.
+        // Nada de leitura, motor ou painel aqui — o trabalho é todo da guia.
+        // (Se o automático ficou ligado, ele NÃO retoma nesta tela: retoma
+        // quando a guia do painel abrir/recarregar, que é onde o motor roda.)
+        // Na guia de outro painel do lab (Recrutamento), nem o botão entra:
+        // um dashboard não flutua sobre o outro.
+        if (!ehGuiaDeOutroPainel()) montarBotaoLancador();
+    } else {
+        // Guia do painel: a página por baixo é o game.php padrão (que traz o
+        // game_data, como no dashboard do V12) — o renderApp troca o corpo
+        // dela pelo dashboard e o motor roda aqui dentro. Mantenha a guia
+        // aberta: fechou a guia, parou o motor.
+        (async () => {
+            aldeias = await minhasAldeias();
+            const focoUrl = new URLSearchParams(location.search).get('village');
+            if (focoUrl) estado.aldeiaId = parseInt(focoUrl) || estado.aldeiaId;
+            if (!estado.aldeiaId) estado.aldeiaId = window.game_data?.village?.id || aldeias[0]?.id || null;
+            if (estado.aldeiaId) salvar();
+            await carregarFatores();
+            montarDashboard();
+            await atualizar();
+            log('Painel pronto (guia própria). Escolha a estratégia ou construa manualmente pelos botões. Mantenha esta guia aberta: é aqui que o motor roda.');
+            if (estado.auto) ligarAuto(); // retoma com um ciclo fresco
+        })();
+    }
 })();
