@@ -75,7 +75,7 @@
     // ESTADO (por mundo/servidor)
     // ============================================================
     const MUNDO = location.host.split('.')[0];
-    const VERSAO = '1.5.0'; // manter igual ao @version do cabeçalho do carregador
+    const VERSAO = '1.6.0'; // manter igual ao @version do cabeçalho do carregador
     const STORAGE_KEY = 'twlab_builder_' + MUNDO;
     const SLOTS_FILA = 2; // fila padrão sem premium; o jogo recusa além disso e o painel trata o erro
 
@@ -812,7 +812,8 @@
             montarDashboard();
             await atualizar();
             log('Painel pronto (guia própria). Escolha a estratégia ou construa manualmente pelos botões. Mantenha esta guia aberta: é aqui que o motor roda.');
-            if (window.__twlabOrigemConstrucao === 'cache') log('Aviso: não consegui buscar a versão nova no GitHub — rodando da cópia local guardada (pode não ser a mais nova).', COR.amarelo);
+            if (window.__twlabOrigemConstrucao === 'cache') log('Aviso: não consegui buscar a versão nova na Cloudflare — rodando da cópia local guardada (pode não ser a mais nova).', COR.amarelo);
+            else if (window.__twlabOrigemConstrucao === 'cloudflare') log('Versão carregada da Cloudflare (fonte principal).');
             if (estado.auto) ligarAuto(); // retoma com um ciclo fresco
         })();
     }

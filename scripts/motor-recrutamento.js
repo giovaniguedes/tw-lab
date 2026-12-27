@@ -60,7 +60,7 @@
     // ESTADO (por mundo/servidor)
     // ============================================================
     const MUNDO = location.host.split('.')[0];
-    const VERSAO = '1.3.0'; // manter igual ao @version do cabeçalho do carregador
+    const VERSAO = '1.4.0'; // manter igual ao @version do cabeçalho do carregador
     const STORAGE_KEY = 'twlab_recruit_' + MUNDO;
 
     let estado = {
@@ -1260,7 +1260,8 @@
             if (!dadosAldeia) await atualizar('silencioso');
             if (!CUSTOS) log('Não consegui ler os custos oficiais do mundo — o recrutamento fica parado até conseguir.', 'error');
             log('Painel pronto (guia própria). O rodízio cobre todas as aldeias com composição definida — defina a de cada uma pelo foco + "Composição" e ative o automático (ou use "Recrutar agora"). Mantenha esta guia aberta: é aqui que o motor roda.');
-            if (window.__twlabOrigemRecrutamento === 'cache') log('Aviso: não consegui buscar a versão nova no GitHub — rodando da cópia local guardada (pode não ser a mais nova).', 'warning');
+            if (window.__twlabOrigemRecrutamento === 'cache') log('Aviso: não consegui buscar a versão nova na Cloudflare — rodando da cópia local guardada (pode não ser a mais nova).', 'warning');
+            else if (window.__twlabOrigemRecrutamento === 'cloudflare') log('Versão carregada da Cloudflare (fonte principal).');
             if (estado.auto) { estado.auto = false; ligarAuto(); } // retoma com um ciclo fresco
         })();
     }
