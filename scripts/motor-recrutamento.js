@@ -1090,7 +1090,7 @@
     function atualizarRotuloBotao() {
         const el = document.getElementById('twrec-float-btn');
         if (!el) return;
-        const txt = (estado.auto && liderVivo()) ? 'Recrutamento · rodando' : 'Recrutamento';
+        const txt = (estado.auto && liderVivo()) ? `Recrutamento · v${VERSAO} · rodando` : `Recrutamento · v${VERSAO}`;
         if (el.textContent !== txt) el.textContent = txt;
     }
 
@@ -1305,7 +1305,7 @@
     // painel — window.open com nome fixo reaproveita a mesma guia.
     function montarBotaoLancador() {
         ui.injectStyles();
-        ui.floatBtn('Recrutamento', () => {
+        ui.floatBtn(`Recrutamento · v${VERSAO}`, () => {
             const vid = window.game_data?.village?.id || estado.aldeiaId || null;
             window.open(urlPainel(location.href, vid), 'TWLabRecrutamento');
         });

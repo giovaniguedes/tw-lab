@@ -1031,7 +1031,7 @@
     // (que usa o padrão de 10px do kit) quando os dois estão instalados.
     function montarBotaoLancador() {
         ui.injectStyles();
-        ui.floatBtn('Construção', () => {
+        ui.floatBtn(`Construção · v${VERSAO}`, () => {
             const vid = window.game_data?.village?.id || estado.aldeiaId || null;
             window.open(urlPainel(location.href, vid), 'TWLabConstrucao');
         }, { top: 48 });
@@ -1043,7 +1043,7 @@
     function atualizarRotuloBotao() {
         const el = document.getElementById('twbuild-float-btn');
         if (!el) return;
-        const txt = (estado.auto && liderVivo()) ? 'Construção · rodando' : 'Construção';
+        const txt = (estado.auto && liderVivo()) ? `Construção · v${VERSAO} · rodando` : `Construção · v${VERSAO}`;
         if (el.textContent !== txt) el.textContent = txt;
     }
 
