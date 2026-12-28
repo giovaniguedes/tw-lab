@@ -51,7 +51,7 @@
     // ESTADO (por mundo/servidor)
     // ============================================================
     const MUNDO = location.host.split('.')[0];
-    const VERSAO = '1.0.2'; // v1.0.2: manda EXATAMENTE o configurado/calculado — alvo que não cabe no fake (ou abaixo do mínimo de 5 hab) é pulado e avisado, sem completar (decisão dele de 28/12; v1.0.1: botão na 3ª fileira)
+    const VERSAO = '1.0.3'; // v1.0.3: ao assumir o motor, roda ciclo novo em vez de honrar o horário guardado (tropa pode ter voltado no meio da espera); v1.0.2: exatamente o configurado, sem completar fake, piso de 5 hab; v1.0.1: botão na 3ª fileira
     const STORAGE_KEY = 'twlab_farm_' + MUNDO;
     const MAPCACHE_KEY = 'twlab_mapcache_farm_' + MUNDO;
     const MAP_TTL_MS = 10 * 60 * 1000; // village.txt: 10 min de cache (o desenho pede TTL razoável)
@@ -1090,16 +1090,18 @@
     function retomarPosAssumir() {
         if (!estado.auto) { runtimePatch(rt => { rt.auto = false; }); return; }
         runtimePatch(rt => { rt.auto = true; });
-        const prox = lerRuntime().proximaVerificacao;
         if (timerAuto) { clearTimeout(timerAuto); timerAuto = null; }
-        if (prox && prox.em > Date.now() + 1000) {
-            timerAuto = setTimeout(cicloAuto, prox.em - Date.now());
-            log(`Retomando: próxima verificação às ${prox.quando} (${prox.modo}).`);
-        } else {
-            const em = Date.now() + 2000;
-            runtimePatch(rt => { rt.proximaVerificacao = { em, quando: new Date(em).toLocaleTimeString('pt-BR'), modo: 'retomada' }; });
-            timerAuto = setTimeout(cicloAuto, 2000);
-        }
+        // v1.0.3: NÃO honra o horário guardado — roda um ciclo novo na
+        // hora. O horário foi calculado com a foto das tropas daquele
+        // momento; tropa volta e treino termina no meio da espera, e
+        // quem assumiu ficava parado até o horário velho mesmo com
+        // tropa em casa (visto ao vivo em 28/12: 7 Bárbaros em casa e
+        // o motor esperando o retorno das 19:59). O ciclo novo relê a
+        // Praça e, se ainda faltar tropa, reagenda pro retorno sozinho.
+        const em = Date.now() + 2000;
+        runtimePatch(rt => { rt.proximaVerificacao = { em, quando: new Date(em).toLocaleTimeString('pt-BR'), modo: 'retomada' }; });
+        log('Retomando: rodando um ciclo novo pra reavaliar as tropas.');
+        timerAuto = setTimeout(cicloAuto, 2000);
     }
     function tentarAssumir() {
         const atual = lerLider();

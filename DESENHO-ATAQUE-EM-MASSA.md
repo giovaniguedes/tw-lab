@@ -174,3 +174,11 @@ cabe no fake é pulado e avisado no log** — nada de completar. A v1.0.2
 também aplica o **mínimo absoluto de 5 habitantes** por ataque (o jogo
 recusou um envio de 3 no teste; piso = maior entre o fake e 5). A regra
 vale pros dois modos (fixo e relatório).
+
+**Achado ao vivo + correção v1.0.3 (28/12, 19:26):** o motor agendou
+"próxima verificação 19:59:42 (retorno das tropas)" num ciclo sem tropa;
+depois a tropa voltou (7 Bárbaros em casa, modelo = 5) e nada reavaliou —
+e a aba que assumiu o motor **honrou o horário guardado** em vez de rodar
+um ciclo novo. Correção: `retomarPosAssumir()` ignora o horário guardado
+e roda um ciclo em ~2s; o ciclo relê a Praça e reagenda pro retorno se
+ainda faltar tropa. Aguardando o "publica" dele.
