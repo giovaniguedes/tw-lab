@@ -1,5 +1,5 @@
 // ============================================================
-// TW Lab — MOTOR do Painel de Construção Inteligente · v1.5.0
+// TW Lab — MOTOR do Painel de Construção Inteligente · v1.7.0
 //
 // Este arquivo NÃO é um userscript: quem carrega ele é o carregador
 // fino instalado no Tampermonkey (scripts/painel-construcao.user.js),
@@ -75,7 +75,7 @@
     // ESTADO (por mundo/servidor)
     // ============================================================
     const MUNDO = location.host.split('.')[0];
-    const VERSAO = '1.6.0'; // manter igual ao @version do cabeçalho do carregador
+    const VERSAO = '1.7.0'; // v1.7.0: motor separado da interface (ver DESENHO-MOTOR-QUALQUER-ABA.md); o carregador NÃO mudou nesta versão
     const STORAGE_KEY = 'twlab_builder_' + MUNDO;
     const SLOTS_FILA = 2; // fila padrão sem premium; o jogo recusa além disso e o painel trata o erro
 
@@ -147,6 +147,101 @@
     }
 
     const MODO_GUIA = ehGuiaPainel();
+
+    // ============================================================
+    // RUNTIME COMPARTILHADO + LIDERANÇA (v1.7.0 — motor em qualquer aba)
+    //
+    // Desenho aprovado em 2026-12-28 (DESENHO-MOTOR-QUALQUER-ABA.md):
+    //  - SERVIÇO: nas telas NORMAIS do jogo (sem marcador de dashboard de
+    //    nenhum dos dois painéis), o motor roda aqui — ciclos, relógio e
+    //    vigia — disputando a liderança entre abas: só UMA aba lidera.
+    //  - PAINEL: a guia twbuild=dashboard vira só janela/controle. Mostra o
+    //    runtime ao vivo, escreve comandos e NUNCA lidera nem roda ciclos.
+    //  - INERTE: na guia do painel irmão (Recrutamento), nada roda nem aparece.
+    //
+    // Comunicação entre abas = localStorage (mesma origem):
+    //  - RUNTIME_KEY: estado vivo (líder, último ciclo, próxima verificação,
+    //    automático, contadores da sessão, log em anel de ~50 linhas e a
+    //    fila de comandos do painel pro serviço).
+    //  - LIDER_KEY: {aba, batimento, tela, desde} — batimento a cada 5s,
+    //    expira em 15s sem renovar.
+    // Configuração continua na STORAGE_KEY de sempre; runtime é separado.
+    // ============================================================
+    const MODO_PAINEL = MODO_GUIA;
+    const MODO_INERTE = !MODO_GUIA && ehGuiaDeOutroPainel();
+    const MODO_SERVICO = !MODO_GUIA && !MODO_INERTE;
+    const RUNTIME_KEY = 'twlab_runtime_construcao_' + MUNDO;
+    const LIDER_KEY = 'twlab_lider_construcao_' + MUNDO;
+    const ABA_SESSION_KEY = 'twlab_aba_construcao_id';
+    const LIDER_BATIMENTO_MS = 5000;
+    const LIDER_EXPIRA_MS = 15000;
+    const COMANDO_TTL_MS = 15000; // forçar/construir velhos demais são ignorados
+
+    // Id desta aba: mora no sessionStorage pra sobreviver à navegação entre
+    // telas do jogo (a mesma aba retoma a liderança na hora, sem esperar expirar).
+    const TAB_ID = (() => {
+        try {
+            let id = sessionStorage.getItem(ABA_SESSION_KEY);
+            if (!id) { id = 'aba-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8); sessionStorage.setItem(ABA_SESSION_KEY, id); }
+            return id;
+        } catch (e) { return 'aba-' + Math.random().toString(36).slice(2, 10); }
+    })();
+
+    let souLider = false;
+    let liderTimer = null, servicoTimer = null, painelTimer = null;
+    let ultimoSeqLogExibido = 0;
+    let processandoComandos = false;
+
+    function runtimePadrao() {
+        return { versao: VERSAO, auto: !!estado.auto, lider: null, ultimoCiclo: null, proximaVerificacao: null, contadores: { ciclos: 0, obras: 0 }, seq: 0, log: [], comandos: [], atualizadoEm: 0 };
+    }
+    function lerRuntime() {
+        try {
+            const rt = JSON.parse(localStorage.getItem(RUNTIME_KEY) || 'null');
+            if (rt && Array.isArray(rt.log) && Array.isArray(rt.comandos)) return Object.assign(runtimePadrao(), rt);
+        } catch (e) {}
+        return runtimePadrao();
+    }
+    function salvarRuntime(rt) { try { rt.atualizadoEm = Date.now(); localStorage.setItem(RUNTIME_KEY, JSON.stringify(rt)); } catch (e) {} }
+    function runtimePatch(fn) { const rt = lerRuntime(); fn(rt); salvarRuntime(rt); return rt; }
+
+    // Log compartilhado: entra no anel do runtime (quem estiver com o painel
+    // aberto enxerga) e, se ESTA aba for o painel, desenha na hora.
+    function registrarLogRuntime(msg, tipo) {
+        const rt = lerRuntime();
+        rt.seq = (rt.seq || 0) + 1;
+        const entrada = { seq: rt.seq, t: Date.now(), msg, tipo: tipo || 'info' };
+        rt.log.push(entrada);
+        if (rt.log.length > 50) rt.log = rt.log.slice(-50);
+        salvarRuntime(rt);
+        return entrada;
+    }
+
+    function telaAtualDescricao() {
+        const scr = new URLSearchParams(location.search).get('screen');
+        return scr ? `aba do jogo (${scr})` : 'aba do jogo';
+    }
+    function lerLider() {
+        try { const l = JSON.parse(localStorage.getItem(LIDER_KEY) || 'null'); return (l && l.aba) ? l : null; } catch (e) { return null; }
+    }
+    function liderVivo(l) {
+        l = l || lerLider();
+        return !!(l && (Date.now() - (l.batimento || 0)) <= LIDER_EXPIRA_MS);
+    }
+    function escreverLider(desde) {
+        const l = { aba: TAB_ID, batimento: Date.now(), tela: telaAtualDescricao(), desde: desde || Date.now() };
+        try { localStorage.setItem(LIDER_KEY, JSON.stringify(l)); } catch (e) {}
+        runtimePatch(rt => { rt.lider = l; });
+        return l;
+    }
+
+    // Comandos do painel pro serviço: fila no runtime, com id e (pros de ação
+    // imediata) validade curta — comando velho não executa atrasado.
+    function enviarComando(tipo, extra) {
+        const cmd = Object.assign({ id: 'cmd-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 7), tipo, em: Date.now() }, extra || {});
+        runtimePatch(rt => { rt.comandos.push(cmd); if (rt.comandos.length > 20) rt.comandos = rt.comandos.slice(-20); });
+        return cmd;
+    }
 
     // ============================================================
     // LEITURA DO JOGO (mesma base comprovada dos scripts antigos)
@@ -469,7 +564,8 @@
     // painel viram os tipos do kit (verde=success, vermelho=error, amarelo=warning).
     function log(msg, cor) {
         const tipo = cor === COR.verde ? 'success' : cor === COR.vermelho ? 'error' : cor === COR.amarelo ? 'warning' : 'info';
-        ui.log(msg, tipo);
+        const entrada = registrarLogRuntime(msg, tipo);
+        if (MODO_PAINEL) { ui.log(msg, tipo); ultimoSeqLogExibido = Math.max(ultimoSeqLogExibido, entrada.seq); }
     }
 
     function aldeiaAtualId() {
@@ -559,10 +655,10 @@
             lista.appendChild(row);
         });
 
-        painel.querySelectorAll('[data-build]').forEach(btn => btn.addEventListener('click', () => acaoConstruir(btn.dataset.build)));
+        painel.querySelectorAll('[data-build]').forEach(btn => btn.addEventListener('click', () => acaoConstruirPainel(btn.dataset.build)));
         painel.querySelectorAll('[data-alvo]').forEach(inp => inp.addEventListener('change', () => {
             estado.alvos[inp.dataset.alvo] = Math.max(0, Math.min(30, parseInt(inp.value) || 0));
-            salvar(); render();
+            salvar(); enviarComando('config'); render();
         }));
         painel.querySelectorAll('[data-up]').forEach(btn => btn.addEventListener('click', () => mover(parseInt(btn.dataset.up), -1)));
         painel.querySelectorAll('[data-down]').forEach(btn => btn.addEventListener('click', () => mover(parseInt(btn.dataset.down), 1)));
@@ -572,7 +668,16 @@
         const j = idx + dir;
         if (j < 0 || j >= estado.ordem.length) return;
         [estado.ordem[idx], estado.ordem[j]] = [estado.ordem[j], estado.ordem[idx]];
-        salvar(); render();
+        salvar(); enviarComando('config'); render();
+    }
+
+    // No painel (v1.7), "Construir" NÃO executa o POST aqui: vira comando pro
+    // serviço na aba do jogo (quem tem a liderança constrói, com releitura).
+    // Sem aba do jogo viva, nem enfileira — comando de obra velho é perigoso.
+    function acaoConstruirPainel(buildingId) {
+        if (!liderVivo()) { log('Nenhuma aba do jogo aberta — o comando de construir não foi enviado. Abra uma tela do jogo pra o motor rodar.', COR.amarelo); return; }
+        enviarComando('construir', { buildingId, expiraEm: Date.now() + COMANDO_TTL_MS });
+        log(`Comando enviado: construir ${EDIFICIOS[buildingId]} (executa a aba do jogo).`);
     }
 
     async function acaoConstruir(buildingId) {
@@ -582,6 +687,7 @@
         log(`Construindo ${EDIFICIOS[buildingId]}...`);
         const r = await construir(vid, buildingId, dados?.upgradeLink);
         if (r.ok) {
+            runtimePatch(rt => { rt.contadores.obras = (rt.contadores.obras || 0) + 1; });
             log(`${EDIFICIOS[buildingId]} entrou na fila.`, COR.verde);
             await atualizar();
         } else {
@@ -609,15 +715,22 @@
             delay = Math.max(15, estado.intervaloSeg) * 1000 * (0.7 + Math.random() * 0.6); modo = 'intervalo base';
         }
         delay = Math.max(10000, Math.min(delay * (1 + Math.random() * 0.08), 15 * 60 * 1000));
-        const quando = new Date(Date.now() + delay).toLocaleTimeString('pt-BR');
+        const em = Date.now() + delay;
+        const quando = new Date(em).toLocaleTimeString('pt-BR');
+        runtimePatch(rt => { rt.proximaVerificacao = { em, quando, modo }; rt.auto = true; });
         ui.updateStat('twbuild-stat-prox', quando);
         const prox = document.getElementById('twbuild-prox');
         if (prox) prox.textContent = `Próxima verificação: ${quando} (${modo})`;
         if (modo !== 'intervalo base') log(`Próxima verificação às ${quando} (${modo}).`);
         timerAuto = setTimeout(cicloAuto, delay);
     }
-    async function cicloAuto() {
-        if (!estado.auto) return;
+    // Um passe completo (ler → recomendar → construir no máximo 1 obra).
+    // Trava de um ciclo por vez, como sempre; quem agenda é o chamador.
+    let cicloRodando = false;
+    async function executarCiclo() {
+        if (cicloRodando) return null;
+        cicloRodando = true;
+        runtimePatch(rt => { rt.ultimoCiclo = Date.now(); rt.contadores.ciclos = (rt.contadores.ciclos || 0) + 1; });
         let sug = null, construiu = false;
         try {
             await atualizar();
@@ -628,7 +741,23 @@
                 if (dados.orderCount < SLOTS_FILA && sug && !sug.esperar) { await acaoConstruir(sug.id); construiu = true; }
             }
         } catch (e) { log('Erro no ciclo automático: ' + e.message, COR.vermelho); }
-        agendarAuto(sug, construiu);
+        finally { cicloRodando = false; }
+        return { sug, construiu };
+    }
+    async function cicloAuto() {
+        if (!estado.auto) return;
+        if (MODO_SERVICO && !souLider) return; // só a aba líder roda ciclo
+        const r = await executarCiclo();
+        if (r) agendarAuto(r.sug, r.construiu);
+    }
+    // Forçar verificação (comando do painel): um passe agora; se o automático
+    // estiver ligado, reagenda a partir dele; se estiver desligado, é só o passe.
+    async function executarForcar() {
+        if (cicloRodando) return;
+        const r = await executarCiclo();
+        if (!r) return;
+        if (estado.auto) agendarAuto(r.sug, r.construiu);
+        else runtimePatch(rt => { rt.proximaVerificacao = null; });
     }
     // Vigia de recursos — ADAPTADO NA v1.4. A FUNÇÃO é a mesma da v1.3.0:
     // acordar o ciclo antes do despertador quando o custo da obra em espera
@@ -644,6 +773,7 @@
     let vigiaEmCurso = false; // trava: uma leitura leve por vez
     async function vigiaRecursosTick() {
         if (!estado.auto || !esperaAlvo || vigiaEmCurso) return;
+        if (MODO_SERVICO && !souLider) return;
         const vid = aldeiaAtualId();
         if (!vid) return;
         vigiaEmCurso = true;
@@ -671,22 +801,203 @@
         }
         ui.updateStat('twbuild-stat-auto', estado.auto ? 'Ligado' : 'Desligado');
     }
+    // Ligar/desligar cientes do modo (v1.7):
+    //  - no PAINEL, viram comando pro serviço (+ estado salvo, que é a fonte
+    //    que o serviço sincroniza); o painel não tem timer nenhum pra mexer.
+    //  - no SERVIÇO líder, aplicam na hora; no serviço não-líder, só salvam —
+    //    quem aplica é a aba líder, via comando/sincronização.
     function ligarAuto() {
         estado.auto = true; salvar();
+        runtimePatch(rt => { rt.auto = true; });
         pintarBotaoAuto();
+        atualizarRotuloBotao();
+        if (MODO_PAINEL) {
+            enviarComando('ligar');
+            if (liderVivo()) log('Automático ligado pelo painel — o motor roda na aba do jogo.', COR.verde);
+            else log('Automático ligado, mas parado — nenhuma aba do jogo aberta. Abra uma tela do jogo pra o motor assumir.', COR.amarelo);
+            atualizarStatusMotor();
+            return;
+        }
         log('Modo automático ligado — seguindo a ordem de prioridade.', COR.verde);
-        iniciarVigia();
-        cicloAuto();
+        if (souLider) { iniciarVigia(); cicloAuto(); }
     }
     function desligarAuto(motivo) {
         estado.auto = false; salvar();
+        runtimePatch(rt => { rt.auto = false; rt.proximaVerificacao = null; });
+        if (MODO_PAINEL) {
+            enviarComando('desligar', { motivo: motivo || null });
+            pintarBotaoAuto();
+            if (motivo) log('Automático desligado: ' + motivo, COR.amarelo);
+            atualizarStatusMotor();
+            return;
+        }
         pararVigia();
         if (timerAuto) { clearTimeout(timerAuto); timerAuto = null; }
         pintarBotaoAuto();
+        atualizarRotuloBotao();
         ui.updateStat('twbuild-stat-prox', '—');
         const prox = document.getElementById('twbuild-prox');
         if (prox) prox.textContent = '';
         if (motivo) log('Automático desligado: ' + motivo, COR.amarelo);
+    }
+
+    // ============================================================
+    // SERVIÇO DE FUNDO (v1.7) — comandos, sincronização e liderança
+    // ============================================================
+    async function tratarComando(cmd) {
+        const expirado = cmd.expiraEm && Date.now() > cmd.expiraEm;
+        if (cmd.tipo === 'ligar') {
+            if (!estado.auto) { estado.auto = true; salvar(); runtimePatch(rt => { rt.auto = true; }); log('Automático ligado pelo painel.', COR.verde); iniciarVigia(); cicloAuto(); }
+            else if (!timerAuto && !cicloRodando) { iniciarVigia(); cicloAuto(); }
+        } else if (cmd.tipo === 'desligar') {
+            if (estado.auto) desligarAuto(cmd.motivo || 'desligado pelo painel');
+            else runtimePatch(rt => { rt.auto = false; rt.proximaVerificacao = null; });
+        } else if (cmd.tipo === 'forcar') {
+            if (expirado) { log('Comando de verificação chegou velho demais — ignorado.', COR.amarelo); return; }
+            if (timerAuto) { clearTimeout(timerAuto); timerAuto = null; }
+            executarForcar();
+        } else if (cmd.tipo === 'construir') {
+            if (expirado) { log('Comando de construir chegou velho demais — ignorado.', COR.amarelo); return; }
+            await atualizar(); // releitura fresca antes do POST, como no ciclo
+            if (dados && !dados.sessaoErro) await acaoConstruir(cmd.buildingId);
+        } else if (cmd.tipo === 'config') {
+            carregar(); // painel mexeu na configuração: relê da chave de sempre
+        }
+    }
+    async function processarComandos() {
+        if (!souLider || processandoComandos) return;
+        const rt = lerRuntime();
+        if (!rt.comandos.length) return;
+        const cmds = rt.comandos;
+        runtimePatch(r => { r.comandos = []; });
+        processandoComandos = true;
+        try { for (const cmd of cmds) { try { await tratarComando(cmd); } catch (e) {} } }
+        finally { processandoComandos = false; }
+    }
+    // O estado salvo é a fonte da verdade do liga/desliga: se o painel (ou
+    // outra guia) mudou estado.auto na chave de configuração, a líder adota.
+    function sincronizarAutoComStorage() {
+        if (!souLider) return;
+        const antes = estado.auto;
+        carregar();
+        if (estado.auto === antes) return;
+        if (estado.auto) { runtimePatch(rt => { rt.auto = true; }); log('Automático ligado — retomando.', COR.verde); iniciarVigia(); cicloAuto(); }
+        else desligarAuto('desligado em outra guia');
+    }
+    function retomarPosAssumir() {
+        if (!estado.auto) { runtimePatch(rt => { rt.auto = false; }); return; }
+        runtimePatch(rt => { rt.auto = true; });
+        iniciarVigia();
+        const prox = lerRuntime().proximaVerificacao;
+        if (timerAuto) { clearTimeout(timerAuto); timerAuto = null; }
+        if (prox && prox.em > Date.now() + 1000) {
+            // Relógio salvo ainda no futuro: agenda só o restante.
+            timerAuto = setTimeout(cicloAuto, prox.em - Date.now());
+            log(`Retomando: próxima verificação às ${prox.quando} (${prox.modo}).`);
+        } else {
+            // Vencida (ou inexistente): roda em segundos.
+            const em = Date.now() + 2000;
+            runtimePatch(rt => { rt.proximaVerificacao = { em, quando: new Date(em).toLocaleTimeString('pt-BR'), modo: 'retomada' }; });
+            timerAuto = setTimeout(cicloAuto, 2000);
+        }
+    }
+    function tentarAssumir() {
+        const atual = lerLider();
+        if (atual && atual.aba !== TAB_ID && liderVivo(atual)) { souLider = false; return false; }
+        const jaEraMeu = !!(atual && atual.aba === TAB_ID);
+        escreverLider(jaEraMeu ? atual.desde : Date.now());
+        if (!souLider) {
+            souLider = true;
+            log('Motor assumido por esta aba');
+            if (window.__twlabOrigemConstrucao === 'cache') log('Aviso: não consegui buscar a versão nova na Cloudflare — rodando da cópia local guardada (pode não ser a mais nova).', COR.amarelo);
+            else if (window.__twlabOrigemConstrucao === 'cloudflare') log('Versão carregada da Cloudflare (fonte principal).');
+            retomarPosAssumir();
+        }
+        return true;
+    }
+    function batimentoLider() {
+        if (souLider) {
+            const atual = lerLider();
+            if (!atual || atual.aba !== TAB_ID) {
+                // Outra aba assumiu (esta ficou congelada além da expiração):
+                // desce em silêncio e para tudo que é de líder.
+                souLider = false;
+                pararVigia();
+                if (timerAuto) { clearTimeout(timerAuto); timerAuto = null; }
+                return;
+            }
+            escreverLider(atual.desde);
+        } else {
+            tentarAssumir();
+        }
+    }
+    function checarRelogioAoVoltar() {
+        if (!souLider || !estado.auto || cicloRodando) return;
+        const prox = lerRuntime().proximaVerificacao;
+        if (prox && prox.em <= Date.now()) {
+            if (timerAuto) { clearTimeout(timerAuto); timerAuto = null; }
+            cicloAuto();
+        }
+    }
+    function iniciarServico() {
+        if (estado.aldeiaId == null) {
+            const vid = window.game_data?.village?.id || null;
+            if (vid) { estado.aldeiaId = vid; salvar(); }
+        }
+        tentarAssumir();
+        liderTimer = setInterval(batimentoLider, LIDER_BATIMENTO_MS);
+        servicoTimer = setInterval(() => {
+            atualizarRotuloBotao();
+            if (souLider) { processarComandos(); sincronizarAutoComStorage(); }
+        }, 2000);
+        if (typeof window.addEventListener === 'function') {
+            window.addEventListener('storage', (e) => {
+                if (e && (e.key === RUNTIME_KEY || e.key === STORAGE_KEY)) {
+                    if (souLider) { processarComandos(); sincronizarAutoComStorage(); }
+                    atualizarRotuloBotao();
+                }
+            });
+            window.addEventListener('focus', checarRelogioAoVoltar);
+            window.addEventListener('beforeunload', () => {
+                if (souLider) { try { localStorage.removeItem(LIDER_KEY); } catch (e) {} runtimePatch(rt => { rt.lider = null; }); }
+            });
+        }
+        if (typeof document.addEventListener === 'function') document.addEventListener('visibilitychange', () => { if (!document.hidden) checarRelogioAoVoltar(); });
+    }
+
+    // ============================================================
+    // PAINEL (v1.7) — status ao vivo do runtime + espelho do log
+    // ============================================================
+    function atualizarStatusMotor() {
+        if (!MODO_PAINEL) return;
+        const lider = lerLider();
+        const vivo = liderVivo(lider);
+        const rt = lerRuntime();
+        ui.updateStat('twbuild-stat-motor', vivo ? `Rodando — ${lider.tela}` : 'Parado — nenhuma aba do jogo aberta');
+        ui.updateStat('twbuild-stat-auto', estado.auto ? 'Ligado' : 'Desligado');
+        const prox = rt.proximaVerificacao;
+        ui.updateStat('twbuild-stat-prox', (vivo && prox) ? prox.quando : '—');
+        const proxEl = document.getElementById('twbuild-prox');
+        if (proxEl) proxEl.textContent = (vivo && prox) ? `Próxima verificação: ${prox.quando} (${prox.modo}) — na aba do jogo` : (vivo ? '' : 'Motor parado: nenhuma aba do jogo aberta.');
+    }
+    function espelharLogRuntime() {
+        const rt = lerRuntime();
+        for (const entrada of rt.log) {
+            if (entrada.seq > ultimoSeqLogExibido) { ui.log(entrada.msg, entrada.tipo); ultimoSeqLogExibido = entrada.seq; }
+        }
+    }
+    function iniciarRefreshPainel() {
+        if (painelTimer) return;
+        painelTimer = setInterval(() => {
+            const antes = estado.auto;
+            carregar();
+            if (estado.auto !== antes) pintarBotaoAuto();
+            atualizarStatusMotor();
+            espelharLogRuntime();
+        }, 2000);
+        if (typeof window.addEventListener === 'function') window.addEventListener('storage', (e) => {
+            if (e && (e.key === RUNTIME_KEY || e.key === LIDER_KEY)) { atualizarStatusMotor(); espelharLogRuntime(); }
+        });
     }
 
     // ============================================================
@@ -724,6 +1035,16 @@
             const vid = window.game_data?.village?.id || estado.aldeiaId || null;
             window.open(urlPainel(location.href, vid), 'TWLabConstrucao');
         }, { top: 48 });
+        atualizarRotuloBotao();
+    }
+    // Sinal discreto (decisão aprovada): o próprio botão lançador ganha
+    // "· rodando" quando o automático está ligado E há uma aba líder viva.
+    // Nada de painel novo nem texto extra na tela do jogo.
+    function atualizarRotuloBotao() {
+        const el = document.getElementById('twbuild-float-btn');
+        if (!el) return;
+        const txt = (estado.auto && liderVivo()) ? 'Construção · rodando' : 'Construção';
+        if (el.textContent !== txt) el.textContent = txt;
     }
 
     // Modo guia: o dashboard completo, no modo nativo do kit.
@@ -743,7 +1064,7 @@
             { label: 'Verificar a cada', id: 'twbuild-cfg-intervalo', type: 'number', value: estado.intervaloSeg, min: 15, max: 600, step: 1, unit: 'segundos (base)' }
         ], (id, val) => {
             if (id === 'twbuild-cfg-aldeia') {
-                estado.aldeiaId = parseInt(val) || null; salvar(); atualizar();
+                estado.aldeiaId = parseInt(val) || null; salvar(); enviarComando('config'); atualizar();
             } else if (id === 'twbuild-cfg-estrategia') {
                 const est = ESTRATEGIAS[val];
                 if (!est) return;
@@ -751,15 +1072,16 @@
                 estado.ordem = [...est.ordem];
                 IDS.forEach(x => { if (!estado.ordem.includes(x)) estado.ordem.push(x); });
                 Object.assign(estado.alvos, est.alvos || {});
-                salvar(); render();
+                salvar(); enviarComando('config'); render();
                 log(`Estratégia aplicada: ${est.nome}`);
             } else if (id === 'twbuild-cfg-intervalo') {
-                estado.intervaloSeg = Math.max(15, Math.min(600, Math.round(val) || 30)); salvar();
+                estado.intervaloSeg = Math.max(15, Math.min(600, Math.round(val) || 30)); salvar(); enviarComando('config');
             }
         });
 
         ui.statsStrip([
             { title: 'Fila de construção', items: [{ icon: '', id: 'twbuild-stat-fila' }] },
+            { title: 'Motor', items: [{ icon: '', id: 'twbuild-stat-motor' }] },
             { title: 'Automático', items: [{ icon: '', id: 'twbuild-stat-auto' }] },
             { title: 'Próxima verificação', items: [{ icon: '', id: 'twbuild-stat-prox' }] }
         ]);
@@ -778,30 +1100,38 @@
             'Registro de atividades'
         );
 
-        // Eventos
-        document.getElementById('twbuild-btn-atualizar').addEventListener('click', atualizar);
+        // Eventos (v1.7): "Atualizar" relê a aldeia pra exibição E manda o
+        // serviço forçar uma verificação; o botão do automático vira comando.
+        document.getElementById('twbuild-btn-atualizar').addEventListener('click', () => {
+            atualizar();
+            if (liderVivo()) { enviarComando('forcar', { expiraEm: Date.now() + COMANDO_TTL_MS }); log('Comando enviado: forçar verificação na aba do jogo.'); }
+            else log('Sem aba do jogo aberta: só atualizei a exibição — o motor está parado.', COR.amarelo);
+        });
         document.getElementById('twbuild-btn-auto').addEventListener('click', () => estado.auto ? desligarAuto() : ligarAuto());
 
         pintarBotaoAuto();
+        atualizarStatusMotor();
     }
 
     // ============================================================
     // INÍCIO (o carregador: dois modos — ver a seção MODO GUIA)
     // ============================================================
     carregar();
-    if (!MODO_GUIA) {
-        // Tela normal do jogo: só o botão "Construção" que abre a guia.
-        // Nada de leitura, motor ou painel aqui — o trabalho é todo da guia.
-        // (Se o automático ficou ligado, ele NÃO retoma nesta tela: retoma
-        // quando a guia do painel abrir/recarregar, que é onde o motor roda.)
-        // Na guia de outro painel do lab (Recrutamento), nem o botão entra:
-        // um dashboard não flutua sobre o outro.
-        if (!ehGuiaDeOutroPainel()) montarBotaoLancador();
+    if (MODO_INERTE) {
+        // Guia do painel irmão (Recrutamento): nada roda nem aparece aqui —
+        // um dashboard não flutua sobre o outro, e esta guia não é tela do jogo.
+    } else if (MODO_SERVICO) {
+        // Tela normal do jogo (v1.7): botão lançador + SERVIÇO DE FUNDO.
+        // O motor roda aqui (se esta aba vencer a eleição de líder), sem
+        // precisar da guia do painel aberta. Automático salvo como ligado
+        // RETOMA SOZINHO ao assumir a liderança (decisão aprovada).
+        montarBotaoLancador();
+        iniciarServico();
     } else {
-        // Guia do painel: a página por baixo é o game.php padrão (que traz o
-        // game_data, como no dashboard do V12) — o renderApp troca o corpo
-        // dela pelo dashboard e o motor roda aqui dentro. Mantenha a guia
-        // aberta: fechou a guia, parou o motor.
+        // Guia do painel (v1.7): só JANELA E CONTROLE. O renderApp troca o
+        // corpo da página pelo dashboard, que lê o runtime ao vivo, mostra o
+        // log do serviço e manda comandos — mas NUNCA lidera nem roda ciclo.
+        // Fechar esta guia não para mais nada.
         (async () => {
             aldeias = await minhasAldeias();
             const focoUrl = new URLSearchParams(location.search).get('village');
@@ -810,11 +1140,14 @@
             if (estado.aldeiaId) salvar();
             await carregarFatores();
             montarDashboard();
+            espelharLogRuntime(); // repõe o histórico do serviço antes das mensagens desta guia
+            iniciarRefreshPainel();
             await atualizar();
-            log('Painel pronto (guia própria). Escolha a estratégia ou construa manualmente pelos botões. Mantenha esta guia aberta: é aqui que o motor roda.');
+            log('Painel pronto (guia própria) — aqui é só janela e controle: quem roda o motor é uma aba normal do jogo. Pode fechar esta guia que o motor continua.');
             if (window.__twlabOrigemConstrucao === 'cache') log('Aviso: não consegui buscar a versão nova na Cloudflare — rodando da cópia local guardada (pode não ser a mais nova).', COR.amarelo);
             else if (window.__twlabOrigemConstrucao === 'cloudflare') log('Versão carregada da Cloudflare (fonte principal).');
-            if (estado.auto) ligarAuto(); // retoma com um ciclo fresco
+            atualizarStatusMotor();
+            if (estado.auto && !liderVivo()) log('Automático está ligado, mas parado — nenhuma aba do jogo aberta.', COR.amarelo);
         })();
     }
 })();

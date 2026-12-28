@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TW Lab — Painel de Construção Inteligente
 // @namespace    https://github.com/giovaniguedes/tw-lab
-// @version      1.6.0
+// @version      1.7.0
 // @downloadURL  https://raw.githubusercontent.com/giovaniguedes/tw-lab/main/scripts/painel-construcao.user.js
 // @updateURL    https://raw.githubusercontent.com/giovaniguedes/tw-lab/main/scripts/painel-construcao.user.js
 // @description  CARREGADOR FINO do Painel de Construção: a cada abertura de página, busca o UI Kit e o motor na Cloudflare (Worker tw-lab, fonte principal) e executa a versão mais nova; se a Cloudflare estiver fora do ar, roda a última cópia boa guardada. Toda a lógica mora no motor (scripts/motor-construcao.js) — aqui não tem regra de negócio.
