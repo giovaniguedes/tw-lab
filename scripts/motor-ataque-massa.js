@@ -51,7 +51,7 @@
     // ESTADO (por mundo/servidor)
     // ============================================================
     const MUNDO = location.host.split('.')[0];
-    const VERSAO = '1.0.4'; // v1.0.4: rótulo honesto — o horário dos comandos é a PRÓXIMA CHEGADA/RETORNO (o menor data-endtime da Praça mistura chegadas e retornos; não é só retorno); v1.0.3: ao assumir, ciclo novo reavalia; v1.0.2: exatamente o configurado, piso de 5 hab; v1.0.1: botão na 3ª fileira
+    const VERSAO = '1.0.5'; // v1.0.5: durante a espera por tropas, recheca a cada 5 min (tropa produzida no meio da espera entra no farm sem esperar o evento); v1.0.4: rótulo próxima chegada/retorno; v1.0.3: ao assumir, ciclo novo reavalia; v1.0.2: exatamente o configurado, piso de 5 hab; v1.0.1: botão na 3ª fileira
     const STORAGE_KEY = 'twlab_farm_' + MUNDO;
     const MAPCACHE_KEY = 'twlab_mapcache_farm_' + MUNDO;
     const MAP_TTL_MS = 10 * 60 * 1000; // village.txt: 10 min de cache (o desenho pede TTL razoável)
@@ -890,10 +890,21 @@
     // ============================================================
     // MODO AUTOMÁTICO (agendamento pelo relógio — espelho dos irmãos)
     // ============================================================
+    const RECHECAGEM_TROPAS_MS = 5 * 60 * 1000; // v1.0.5: rechecar a cada 5 min durante espera por tropas
+    let ultimoModoAgendado = null;
     function agendarAuto(info) {
         if (!estado.auto) return;
         let delay, modo;
-        if (info && info.semTropas && info.proximoEvento) { delay = info.proximoEvento - Date.now() + 4000; modo = 'próxima chegada/retorno'; }
+        if (info && info.semTropas && info.proximoEvento) {
+            const ateEvento = info.proximoEvento - Date.now() + 4000;
+            // v1.0.5 (pedido dele): a espera pelo próximo evento pode ser
+            // longa e tropa NOVA termina de produzir no meio — sem
+            // rechecar, o motor não vê a tropa produzida e não relança.
+            // Espera longa vira rechecagem a cada 5 min; o evento continua
+            // sendo o limite: o que vier primeiro acorda o ciclo.
+            if (ateEvento > RECHECAGEM_TROPAS_MS) { delay = RECHECAGEM_TROPAS_MS; modo = 'rechecagem — produção de tropas'; }
+            else { delay = ateEvento; modo = 'próxima chegada/retorno'; }
+        }
         else if (info && info.semTropas) { delay = 5 * 60 * 1000; modo = 'sem tropas e nada fora — nova tentativa'; }
         else if (info && info.proximaElegivelEm) { delay = info.proximaElegivelEm - Date.now() + 3000; modo = 'próximo alvo liberado'; }
         else if (info && info.semAlvos) { delay = 10 * 60 * 1000; modo = 'sem alvos no raio'; }
@@ -910,7 +921,10 @@
         ui.updateStat('twfarm-stat-prox', quando);
         const el = document.getElementById('twfarm-prox');
         if (el) el.textContent = `Próxima verificação: ${quando} (${modo})`;
-        if (modo !== 'intervalo base') log(`Próxima verificação às ${quando} (${modo}).`);
+        // Rechecagem repetida não inunda o log: só anuncia quando o
+        // motivo muda (ou na primeira vez).
+        if (modo !== 'intervalo base' && modo !== ultimoModoAgendado) log(`Próxima verificação às ${quando} (${modo}).`);
+        ultimoModoAgendado = modo;
         timerAuto = setTimeout(cicloAuto, delay);
     }
     async function executarCiclo() {

@@ -189,3 +189,11 @@ o menor `data-endtime` da Praça, que mistura chegadas ao alvo e retornos
 Variável virou `proximoEvento`, modo virou "próxima chegada/retorno" e os
 textos do painel/log acompanham. O comportamento de agendar não muda —
 acordar na chegada e reagendar é correto; errado era o nome.
+
+**Rechecagem durante a espera — v1.0.5 (28/12, pedido dele: "precisa de
+uma verificação sempre pois posso produzir mais"):** na espera por tropas
+com próximo evento a mais de 5 min, o motor acorda a cada 5 min
+(modo "rechecagem — produção de tropas"), relê a Praça e relança se a
+produção completou o modelo; o evento segue como limite (o que vier
+primeiro). Log anuncia a rechecagem só quando o motivo muda, pra não
+inundar. Aguardando o "publica" dele.
