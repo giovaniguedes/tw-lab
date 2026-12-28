@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TW Lab — Recrutamento Automático
 // @namespace    https://github.com/giovaniguedes/tw-lab
-// @version      1.5.0
+// @version      1.5.1
 // @downloadURL  https://raw.githubusercontent.com/giovaniguedes/tw-lab/main/scripts/recrutamento-automatico.user.js
 // @updateURL    https://raw.githubusercontent.com/giovaniguedes/tw-lab/main/scripts/recrutamento-automatico.user.js
 // @description  CARREGADOR FINO do Recrutamento Automático: a cada abertura de página, busca o UI Kit e o motor na Cloudflare (Worker tw-lab, fonte principal) e executa a versão mais nova; se a Cloudflare estiver fora do ar, roda a última cópia boa guardada. Toda a lógica mora no motor (scripts/motor-recrutamento.js) — aqui não tem regra de negócio.

@@ -60,7 +60,7 @@
     // ESTADO (por mundo/servidor)
     // ============================================================
     const MUNDO = location.host.split('.')[0];
-    const VERSAO = '1.5.0'; // v1.5.0: motor separado da interface (ver DESENHO-MOTOR-QUALQUER-ABA.md); o carregador NÃO mudou nesta versão
+    const VERSAO = '1.5.1'; // v1.5.1: botão dividido com interruptor ON/OFF (v1.5.0: motor separado da interface — ver DESENHO-MOTOR-QUALQUER-ABA.md)
     const STORAGE_KEY = 'twlab_recruit_' + MUNDO;
 
     function estadoInicial() {
@@ -1085,13 +1085,22 @@
     }
 
     // Sinal discreto (decisão aprovada): o próprio botão lançador ganha
-    // "· rodando" quando o automático está ligado E há uma aba líder viva.
+    // "· rodando" quando o automático está ligado E há uma aba líder viva,
+    // e a pílula do interruptor mostra ON/OFF pelo estado do automático.
     // Nada de painel novo nem texto extra na tela do jogo.
     function atualizarRotuloBotao() {
-        const el = document.getElementById('twrec-float-btn');
-        if (!el) return;
+        const rotulo = document.getElementById('twrec-float-label');
+        if (!rotulo) return;
         const txt = (estado.auto && liderVivo()) ? `Recrutamento · v${VERSAO} · rodando` : `Recrutamento · v${VERSAO}`;
-        if (el.textContent !== txt) el.textContent = txt;
+        if (rotulo.textContent !== txt) rotulo.textContent = txt;
+        const interruptor = document.getElementById('twrec-float-switch');
+        if (interruptor) {
+            const onTxt = estado.auto ? 'ON' : 'OFF';
+            if (interruptor.textContent !== onTxt) interruptor.textContent = onTxt;
+            interruptor.style.background = estado.auto ? 'var(--twui-green)' : 'transparent';
+            interruptor.style.color = estado.auto ? '#101510' : 'var(--twui-text-dim)';
+            interruptor.style.borderColor = estado.auto ? 'transparent' : 'var(--twui-border)';
+        }
     }
 
     // ============================================================
@@ -1221,6 +1230,7 @@
         tentarAssumir();
         liderTimer = setInterval(batimentoLider, LIDER_BATIMENTO_MS);
         servicoTimer = setInterval(() => {
+            if (!souLider) carregar(); // aba não-líder: rótulo/interruptor sempre com o estado fresco
             atualizarRotuloBotao();
             if (souLider) { processarComandos(); sincronizarAutoComStorage(); }
         }, 2000);
@@ -1305,10 +1315,28 @@
     // painel — window.open com nome fixo reaproveita a mesma guia.
     function montarBotaoLancador() {
         ui.injectStyles();
-        ui.floatBtn(`Recrutamento · v${VERSAO}`, () => {
+        // Botão dividido (decisão aprovada): o texto abre o painel; a
+        // pílula ON/OFF na ponta é um interruptor que liga/desliga o
+        // automático SEM abrir o painel (clique nela não propaga).
+        ui.floatBtn(`<span id="twrec-float-label">Recrutamento · v${VERSAO}</span><span id="twrec-float-switch" title="Ligar/desligar o automático" style="display:inline-block;margin-left:7px;padding:1px 8px;border-radius:999px;font-size:10px;font-weight:bold;letter-spacing:.5px;cursor:pointer;border:1px solid var(--twui-border);background:transparent;color:var(--twui-text-dim);">OFF</span>`, () => {
             const vid = window.game_data?.village?.id || estado.aldeiaId || null;
             window.open(urlPainel(location.href, vid), 'TWLabRecrutamento');
         });
+        const interruptor = document.getElementById('twrec-float-switch');
+        if (interruptor) interruptor.addEventListener('click', alternarAutoPeloInterruptor);
+        atualizarRotuloBotao();
+    }
+    // Interruptor do botão: relê a configuração (o estado desta aba pode
+    // estar velho se ela não é a líder), manda o comando pro runtime e,
+    // se esta aba é a líder, processa na hora; senão a líder processa
+    // pelo evento storage / ciclo de 2s — mesmo caminho dos comandos
+    // do painel. Ligar sem líder viva: esta aba assume na próxima
+    // eleição (batimento de 5s) e o comando é processado em seguida.
+    function alternarAutoPeloInterruptor(ev) {
+        if (ev) { ev.stopPropagation(); ev.preventDefault(); }
+        carregar();
+        enviarComando(estado.auto ? 'desligar' : 'ligar');
+        if (souLider) processarComandos();
         atualizarRotuloBotao();
     }
 
