@@ -159,3 +159,10 @@ Construída LOCALMENTE, sem publicar nada (Cloudflare e GitHub intocados):
 - Pendente pra quando ele mandar publicar: subir o motor pro Worker
   `tw-lab` (rota `/motor-ataque-massa.js`) e o par pro GitHub — e a
   prova no jogo dele, no 144.
+
+**Correção v1.0.1 (28/12, mesmo dia):** no teste dele, o botão lançador do
+Ataque em Massa apareceu **sobreposto** ao do Recrutamento — a v1.0.0 chamou
+o `floatBtn` sem posição e caiu no padrão (topo 10px, a fileira do
+Recrutamento). Corrigido: fileiras dos lançadores passam a ser
+Recrutamento 10 · Construção 48 · **Ataque em Massa 86**. Só o motor mudou
+(posição + versão); carregador segue 1.0.0.

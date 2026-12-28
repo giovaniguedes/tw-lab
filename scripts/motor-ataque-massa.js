@@ -51,7 +51,7 @@
     // ESTADO (por mundo/servidor)
     // ============================================================
     const MUNDO = location.host.split('.')[0];
-    const VERSAO = '1.0.0';
+    const VERSAO = '1.0.1'; // v1.0.1: botão lançador na 3ª fileira (top 86) — não sobrepõe mais o do Recrutamento
     const STORAGE_KEY = 'twlab_farm_' + MUNDO;
     const MAPCACHE_KEY = 'twlab_mapcache_farm_' + MUNDO;
     const MAP_TTL_MS = 10 * 60 * 1000; // village.txt: 10 min de cache (o desenho pede TTL razoável)
@@ -1248,7 +1248,7 @@
         ui.floatBtn(`<span id="twfarm-float-label">Ataque em Massa · v${VERSAO}</span><span id="twfarm-float-switch" title="Ligar/desligar o automático" style="display:inline-block;margin-left:7px;padding:1px 8px;border-radius:999px;font-size:10px;font-weight:bold;letter-spacing:.5px;cursor:pointer;border:1px solid var(--twui-border);background:transparent;color:var(--twui-text-dim);">OFF</span>`, () => {
             const vid = window.game_data?.village?.id || estado.aldeiaId || null;
             window.open(urlPainel(location.href, vid), 'TWLabAtaqueMassa');
-        });
+        }, { top: 86 }); // 3ª fileira dos lançadores: Recrutamento 10 · Construção 48 · Ataque em Massa 86 — sem isso ele nascia em cima do Recrutamento (v1.0.1)
         const interruptor = document.getElementById('twfarm-float-switch');
         if (interruptor) interruptor.addEventListener('click', alternarAutoPeloInterruptor);
         atualizarRotuloBotao();
