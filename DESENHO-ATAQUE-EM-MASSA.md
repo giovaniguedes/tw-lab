@@ -166,3 +166,11 @@ o `floatBtn` sem posição e caiu no padrão (topo 10px, a fileira do
 Recrutamento). Corrigido: fileiras dos lançadores passam a ser
 Recrutamento 10 · Construção 48 · **Ataque em Massa 86**. Só o motor mudou
 (posição + versão); carregador segue 1.0.0.
+
+**Decisão pós-teste + v1.0.2 (28/12):** no primeiro farm real (modelo dele:
+Bárbaro/machado = 5; 27 em casa), saíram 5, 5, 15 e 17 — o complemento do
+fake. Ele decidiu: **manda exatamente o configurado/calculado; alvo que não
+cabe no fake é pulado e avisado no log** — nada de completar. A v1.0.2
+também aplica o **mínimo absoluto de 5 habitantes** por ataque (o jogo
+recusou um envio de 3 no teste; piso = maior entre o fake e 5). A regra
+vale pros dois modos (fixo e relatório).

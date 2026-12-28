@@ -51,7 +51,7 @@
     // ESTADO (por mundo/servidor)
     // ============================================================
     const MUNDO = location.host.split('.')[0];
-    const VERSAO = '1.0.1'; // v1.0.1: botão lançador na 3ª fileira (top 86) — não sobrepõe mais o do Recrutamento
+    const VERSAO = '1.0.2'; // v1.0.2: manda EXATAMENTE o configurado/calculado — alvo que não cabe no fake (ou abaixo do mínimo de 5 hab) é pulado e avisado, sem completar (decisão dele de 28/12; v1.0.1: botão na 3ª fileira)
     const STORAGE_KEY = 'twlab_farm_' + MUNDO;
     const MAPCACHE_KEY = 'twlab_mapcache_farm_' + MUNDO;
     const MAP_TTL_MS = 10 * 60 * 1000; // village.txt: 10 min de cache (o desenho pede TTL razoável)
@@ -645,9 +645,11 @@
     //  - fixo: a grade que ele digitou;
     //  - relatório: menor qtd da unidade de carga cuja capacidade
     //    cubra recursos vistos × (1 + margem); sem leitura → fixo;
-    //  - fake: população enviada ≥ fake_limit% dos pontos do alvo —
-    //    completa com a 1ª unidade não-zero (no relatório, a de carga);
-    //    composição toda zero = pula o alvo e avisa.
+    //  - fake: população enviada precisa ser ≥ fake_limit% dos pontos
+    //    do alvo E ≥ 5 habitantes (mínimo absoluto do jogo, visto na
+    //    recusa real de 28/12). Decisão dele (28/12): NÃO completa —
+    //    manda exatamente o configurado/calculado; alvo que não cabe
+    //    é PULADO e avisado no log. Composição toda zero = idem.
     // ============================================================
     function unidadeDeCarga() {
         const mundo = unidadesDoMundo();
@@ -674,21 +676,14 @@
         for (const u of unidadesDoMundo()) { const n = Math.max(0, Math.floor(comp[u] || 0)); if (n > 0) limpa[u] = n; }
         comp = limpa;
         if (!Object.keys(comp).length) return { erro: 'vazia' };
-        // Limite de fake do mundo (get_config): completa se ficou abaixo.
+        // Limite de fake do mundo (get_config) + mínimo absoluto do jogo
+        // (5 habitantes): NÃO completa (decisão dele, 28/12) — composição
+        // abaixo do mínimo = alvo pulado e avisado por quem chamou.
         const fake = PERFIL_MUNDO?.fake_limit;
-        if (fake) {
-            const minPop = Math.ceil((alvo.pontos || 0) * fake / 100);
-            let pop = popDe(comp);
-            if (pop < minPop) {
-                const uc = baseRelatorio ? unidadeDeCarga() : Object.keys(comp)[0];
-                const popU = CUSTOS?.[uc]?.pop || 0;
-                if (uc && popU > 0) {
-                    const falta = Math.ceil((minPop - pop) / popU);
-                    comp[uc] = (comp[uc] || 0) + falta;
-                    pop = popDe(comp);
-                }
-            }
-        }
+        const minFake = fake ? Math.ceil((alvo.pontos || 0) * fake / 100) : 0;
+        const minPop = Math.max(minFake, 5);
+        const pop = popDe(comp);
+        if (pop < minPop) return { erro: 'fake', minPop, pop };
         return { comp, cargaTotal: cargaDe(comp), qtdTotal: qtdDe(comp) };
     }
     function cobre(tropasCasa, comp) {
@@ -852,11 +847,13 @@
         const tropasCasa = { ...praca.tropasCasa };
         let ataques = 0, primeiro = true;
         const avisosVazia = [];
+        const avisosFake = [];
 
         for (const alvo of elegiveis) {
             if (abortarCiclo || !estado.auto) break;
             const calc = calcularComposicao(alvo);
             if (calc.erro === 'vazia') { avisosVazia.push(alvo.coord); continue; }
+            if (calc.erro === 'fake') { avisosFake.push(`${alvo.coord} (precisa ${calc.minPop} hab, composição tem ${calc.pop})`); continue; }
             if (!cobre(tropasCasa, calc.comp)) {
                 if (ataques === 0) log(`Tropas em casa não cobrem o ataque pra ${alvo.coord} (${resumoComp(calc.comp)}). Esperando retorno de tropas.`, 'warning');
                 return { ataques, semTropas: true, retornoMaisCedo: praca.retornoMaisCedo, proximaElegivelEm: proximaElegivel(alvos) };
@@ -881,6 +878,7 @@
             log(`Ataque enviado pra ${alvo.coord} (${alvo.tipo === 'jogador' ? 'jogador' : 'bárbara'}, ${fmtDist(alvo.dist)} campos): ${resumoComp(calc.comp)}.`, 'success');
         }
         if (avisosVazia.length) log(`Composição vazia — alvos pulados: ${avisosVazia.join(', ')}. Defina o modelo no painel.`, 'warning');
+        if (avisosFake.length) log(`Alvos pulados pelo limite de fake — mando exatamente o configurado, sem completar: ${avisosFake.join(' · ')}.`, 'warning');
         return { ataques, proximaElegivelEm: proximaElegivel(alvos), semAlvos: alvos.length === 0 };
     }
     // Quando o próximo alvo sai do descanso (menor proximaVisita entre os ativos)
@@ -1484,7 +1482,7 @@
                 <input id="twfarm-margem" type="number" min="0" max="300" step="5" value="${estado.margemPct}" style="width:64px;background:var(--twui-bg);border:1px solid var(--twui-border);color:var(--twui-text);border-radius:4px;padding:3px 5px;text-align:center;font-size:11px;"> %
             </label>
         </div>
-        <div style="font-size:11px;opacity:.75;margin-bottom:6px;">Modelo fixo: a composição sai igual pra todo alvo (o limite de fake do mundo completa quando precisa). Pelo relatório: a unidade de carga vai na medida dos recursos que o último relatório viu no alvo, com a margem — alvo sem leitura cai no modelo fixo.</div>
+        <div style="font-size:11px;opacity:.75;margin-bottom:6px;">Modelo fixo: a composição sai igual pra todo alvo, exatamente como configurada — alvo cujo limite de fake pede mais que a composição é pulado e avisado no log (o motor não completa). Pelo relatório: a unidade de carga vai na medida dos recursos que o último relatório viu no alvo, com a margem — alvo sem leitura cai no modelo fixo; a mesma regra do fake vale pro calculado.</div>
         <div class="twfarm-editor-grid">`;
         for (const u of mundo) {
             html += `<label class="twfarm-editor-item">
