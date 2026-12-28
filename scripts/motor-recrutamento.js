@@ -1,5 +1,5 @@
 // ============================================================
-// TW Lab — MOTOR do Recrutamento Automático · v1.3.0
+// TW Lab — MOTOR do Recrutamento Automático · v1.5.0
 //
 // Este arquivo NÃO é um userscript: quem carrega ele é o carregador
 // fino instalado no Tampermonkey (scripts/recrutamento-automatico.user.js),
@@ -60,22 +60,25 @@
     // ESTADO (por mundo/servidor)
     // ============================================================
     const MUNDO = location.host.split('.')[0];
-    const VERSAO = '1.4.0'; // manter igual ao @version do cabeçalho do carregador
+    const VERSAO = '1.5.0'; // v1.5.0: motor separado da interface (ver DESENHO-MOTOR-QUALQUER-ABA.md); o carregador NÃO mudou nesta versão
     const STORAGE_KEY = 'twlab_recruit_' + MUNDO;
 
-    let estado = {
-        aldeiaId: null,
-        reservaPct: 10,     // % do armazém que NUNCA é gasto (por recurso)
-        folgaPop: 0,        // população a manter livre além do alvo
-        intervaloSeg: 60,   // intervalo base de segurança do automático
-        auto: false,
-        minimizado: false,
-        editorAberto: false,
-        composicoes: {},    // { [aldeiaId]: { preset: 'ataque'|'defesa'|'personalizado', alvo: {unidade: qtd} } }
-        recrutadosSessao: 0,
-        recrutadosTotal: 0,
-        ciclos: 0
-    };
+    function estadoInicial() {
+        return {
+            aldeiaId: null,
+            reservaPct: 10,     // % do armazém que NUNCA é gasto (por recurso)
+            folgaPop: 0,        // população a manter livre além do alvo
+            intervaloSeg: 60,   // intervalo base de segurança do automático
+            auto: false,
+            minimizado: false,
+            editorAberto: false,
+            composicoes: {},    // { [aldeiaId]: { preset: 'ataque'|'defesa'|'personalizado', alvo: {unidade: qtd} } }
+            recrutadosSessao: 0,
+            recrutadosTotal: 0,
+            ciclos: 0
+        };
+    }
+    let estado = estadoInicial();
 
     function salvar() { try { localStorage.setItem(STORAGE_KEY, JSON.stringify(estado)); } catch (e) {} }
     function carregar() {
@@ -167,6 +170,104 @@
     const MODO_GUIA = ehGuiaPainel();
 
     // ============================================================
+    // RUNTIME COMPARTILHADO + LIDERANÇA (v1.5.0 — motor em qualquer aba)
+    //
+    // Desenho aprovado em 2026-12-28 (DESENHO-MOTOR-QUALQUER-ABA.md),
+    // espelhando o piloto da Construção v1.7.0:
+    //  - SERVIÇO: nas telas NORMAIS do jogo (sem marcador de dashboard de
+    //    nenhum dos dois painéis), o motor roda aqui — rodízio, relógio e
+    //    vigia — disputando a liderança entre abas: só UMA aba lidera.
+    //  - PAINEL: a guia twrecruit=dashboard vira só janela/controle. Mostra o
+    //    runtime ao vivo, escreve comandos e NUNCA lidera nem roda ciclos.
+    //  - INERTE: na guia do painel irmão (Construção), nada roda nem aparece.
+    //
+    // Comunicação entre abas = localStorage (mesma origem):
+    //  - RUNTIME_KEY: estado vivo (líder, último ciclo, próxima verificação,
+    //    automático, contadores da sessão, log em anel de ~50 linhas e a
+    //    fila de comandos do painel pro serviço).
+    //  - LIDER_KEY: {aba, batimento, tela, desde} — batimento a cada 5s,
+    //    expira em 15s sem renovar.
+    // Configuração continua na STORAGE_KEY de sempre; runtime é separado.
+    // As chaves são próprias do Recrutamento: os líderes de Construção e
+    // Recrutamento são independentes e podem morar em abas diferentes.
+    // ============================================================
+    const MODO_PAINEL = MODO_GUIA;
+    const MODO_INERTE = !MODO_GUIA && ehGuiaConstrutor();
+    const MODO_SERVICO = !MODO_GUIA && !MODO_INERTE;
+    const RUNTIME_KEY = 'twlab_runtime_recrutamento_' + MUNDO;
+    const LIDER_KEY = 'twlab_lider_recrutamento_' + MUNDO;
+    const ABA_SESSION_KEY = 'twlab_aba_recrutamento_id';
+    const LIDER_BATIMENTO_MS = 5000;
+    const LIDER_EXPIRA_MS = 15000;
+    const COMANDO_TTL_MS = 15000; // comando de ação imediata (Recrutar agora) velho demais é ignorado
+
+    // Id desta aba: mora no sessionStorage pra sobreviver à navegação entre
+    // telas do jogo (a mesma aba retoma a liderança na hora, sem esperar expirar).
+    const TAB_ID = (() => {
+        try {
+            let id = sessionStorage.getItem(ABA_SESSION_KEY);
+            if (!id) { id = 'aba-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8); sessionStorage.setItem(ABA_SESSION_KEY, id); }
+            return id;
+        } catch (e) { return 'aba-' + Math.random().toString(36).slice(2, 10); }
+    })();
+
+    let souLider = false;
+    let liderTimer = null, servicoTimer = null, painelTimer = null;
+    let ultimoSeqLogExibido = 0;
+    let processandoComandos = false;
+
+    function runtimePadrao() {
+        return { versao: VERSAO, auto: !!estado.auto, lider: null, ultimoCiclo: null, proximaVerificacao: null, contadores: { ciclos: 0, recrutados: 0 }, seq: 0, log: [], comandos: [], atualizadoEm: 0 };
+    }
+    function lerRuntime() {
+        try {
+            const rt = JSON.parse(localStorage.getItem(RUNTIME_KEY) || 'null');
+            if (rt && Array.isArray(rt.log) && Array.isArray(rt.comandos)) return Object.assign(runtimePadrao(), rt);
+        } catch (e) {}
+        return runtimePadrao();
+    }
+    function salvarRuntime(rt) { try { rt.atualizadoEm = Date.now(); localStorage.setItem(RUNTIME_KEY, JSON.stringify(rt)); } catch (e) {} }
+    function runtimePatch(fn) { const rt = lerRuntime(); fn(rt); salvarRuntime(rt); return rt; }
+
+    // Log compartilhado: entra no anel do runtime (quem estiver com o painel
+    // aberto enxerga) e, se ESTA aba for o painel, desenha na hora.
+    function registrarLogRuntime(msg, tipo) {
+        const rt = lerRuntime();
+        rt.seq = (rt.seq || 0) + 1;
+        const entrada = { seq: rt.seq, t: Date.now(), msg, tipo: tipo || 'info' };
+        rt.log.push(entrada);
+        if (rt.log.length > 50) rt.log = rt.log.slice(-50);
+        salvarRuntime(rt);
+        return entrada;
+    }
+
+    function telaAtualDescricao() {
+        const scr = new URLSearchParams(location.search).get('screen');
+        return scr ? `aba do jogo (${scr})` : 'aba do jogo';
+    }
+    function lerLider() {
+        try { const l = JSON.parse(localStorage.getItem(LIDER_KEY) || 'null'); return (l && l.aba) ? l : null; } catch (e) { return null; }
+    }
+    function liderVivo(l) {
+        l = l || lerLider();
+        return !!(l && (Date.now() - (l.batimento || 0)) <= LIDER_EXPIRA_MS);
+    }
+    function escreverLider(desde) {
+        const l = { aba: TAB_ID, batimento: Date.now(), tela: telaAtualDescricao(), desde: desde || Date.now() };
+        try { localStorage.setItem(LIDER_KEY, JSON.stringify(l)); } catch (e) {}
+        runtimePatch(rt => { rt.lider = l; });
+        return l;
+    }
+
+    // Comandos do painel pro serviço: fila no runtime, com id e (pros de ação
+    // imediata) validade curta — comando velho não executa atrasado.
+    function enviarComando(tipo, extra) {
+        const cmd = Object.assign({ id: 'cmd-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 7), tipo, em: Date.now() }, extra || {});
+        runtimePatch(rt => { rt.comandos.push(cmd); if (rt.comandos.length > 20) rt.comandos = rt.comandos.slice(-20); });
+        return cmd;
+    }
+
+    // ============================================================
     // UTILIDADES
     // ============================================================
     const esperar = (ms) => new Promise(r => setTimeout(r, ms));
@@ -185,7 +286,12 @@
         const h = Math.floor(seg / 3600), m = Math.round((seg % 3600) / 60);
         return h > 0 ? `${h}h${String(m).padStart(2, '0')}` : `${m}min`;
     }
-    function log(msg, tipo) { ui.log(msg, tipo || 'info'); }
+    // Log (v1.5): toda mensagem entra no anel do runtime (a aba líder escreve,
+    // o painel espelha); na guia do painel, desenha na hora no log do kit.
+    function log(msg, tipo) {
+        const entrada = registrarLogRuntime(msg, tipo || 'info');
+        if (MODO_PAINEL) { ui.log(msg, tipo || 'info'); ultimoSeqLogExibido = Math.max(ultimoSeqLogExibido, entrada.seq); }
+    }
 
     // Extrai um objeto JS embutido no HTML (mesma técnica do Painel de Construção)
     function extrairObjeto(source, marcador) {
@@ -840,7 +946,9 @@
             delay = Math.max(15, estado.intervaloSeg) * 1000 * (0.7 + Math.random() * 0.6); modo = 'intervalo base';
         }
         delay = Math.max(10000, Math.min(delay * (1 + Math.random() * 0.08), 15 * 60 * 1000));
-        const quando = new Date(Date.now() + delay).toLocaleTimeString('pt-BR');
+        const em = Date.now() + delay;
+        const quando = new Date(em).toLocaleTimeString('pt-BR');
+        runtimePatch(rt => { rt.proximaVerificacao = { em, quando, modo }; rt.auto = true; });
         ui.updateStat('twrec-stat-prox', quando);
         const el = document.getElementById('twrec-prox');
         if (el) el.textContent = `Próxima verificação: ${quando} (${modo})`;
@@ -848,16 +956,46 @@
         timerAuto = setTimeout(cicloAuto, delay);
     }
 
-    async function cicloAuto() {
-        if (!estado.auto || cicloRodando) { if (estado.auto && !cicloRodando) agendarAuto(null); return; }
+    // Um passe completo do rodízio (ler → avaliar → recrutar), com a trava de
+    // um ciclo por vez de sempre. Registra o passe no runtime (último ciclo e
+    // contadores espelhados do estado) pra o painel mostrar sem rodar nada.
+    async function executarCiclo() {
+        if (cicloRodando) return null;
         cicloRodando = true;
+        runtimePatch(rt => { rt.ultimoCiclo = Date.now(); });
         let info = null;
         try { info = await executarRodizio(); }
         catch (e) { log('Erro no ciclo automático: ' + e.message, 'error'); }
         cicloRodando = false;
-        if (info && info.semComposicao && estado.auto) { desligarAuto('nenhuma aldeia com composição definida'); return; }
-        if (info && info.todasCompletas && estado.auto) { desligarAuto('todas as composições completas'); return; }
+        runtimePatch(rt => { rt.contadores.ciclos = estado.ciclos || 0; rt.contadores.recrutados = estado.recrutadosSessao || 0; });
+        return info;
+    }
+    // Paradas que encerram o automático depois de um passe (as de sempre:
+    // nada definido pra recrutar, ou tudo completo). Devolve true se desligou.
+    function aposCicloDesliga(info) {
+        if (info && info.semComposicao && estado.auto) { desligarAuto('nenhuma aldeia com composição definida'); return true; }
+        if (info && info.todasCompletas && estado.auto) { desligarAuto('todas as composições completas'); return true; }
+        return false;
+    }
+    async function cicloAuto() {
+        if (!estado.auto) return;
+        if (MODO_SERVICO && !souLider) return; // só a aba líder roda ciclo
+        if (cicloRodando) { agendarAuto(null); return; }
+        const info = await executarCiclo();
+        if (!info) return;
+        if (aposCicloDesliga(info)) return;
         agendarAuto(info);
+    }
+    // Forçar verificação (comando do painel — o "Recrutar agora"): um passe
+    // agora; se o automático estiver ligado, reagenda a partir dele; se
+    // estiver desligado, é só o passe.
+    async function executarForcar() {
+        if (cicloRodando) return;
+        const info = await executarCiclo();
+        if (!info) return;
+        if (aposCicloDesliga(info)) return;
+        if (estado.auto) agendarAuto(info);
+        else runtimePatch(rt => { rt.proximaVerificacao = null; });
     }
 
     // Vigia (20s) — ADAPTADO NA v1.2. A FUNÇÃO é a mesma de sempre: acordar o
@@ -875,6 +1013,7 @@
 
     async function vigiaTick() {
         if (!estado.auto || vigiaEmCurso) return;
+        if (MODO_SERVICO && !souLider) return; // vigia é da aba líder
         const vid = vigiaAldeiaId;
         if (vid == null) return;
         const alvo = esperaAlvos[vid];
@@ -897,21 +1036,42 @@
     function iniciarVigia() { if (!vigiaTimer) vigiaTimer = setInterval(vigiaTick, 20000); }
     function pararVigia() { if (vigiaTimer) { clearInterval(vigiaTimer); vigiaTimer = null; } esperaAlvos = {}; vigiaAldeiaId = null; }
 
+    // Ligar/desligar cientes do modo (v1.5):
+    //  - no PAINEL, viram comando pro serviço (+ estado salvo, que é a fonte
+    //    que o serviço sincroniza); o painel não tem timer nenhum pra mexer.
+    //  - no SERVIÇO líder, aplicam na hora; no serviço não-líder, só salvam —
+    //    quem aplica é a aba líder, via comando/sincronização.
     function ligarAuto() {
-        if (estado.auto) return;
         estado.auto = true; salvar();
+        runtimePatch(rt => { rt.auto = true; });
         pintarBotaoAuto();
+        atualizarRotuloBotao();
+        if (MODO_PAINEL) {
+            enviarComando('ligar');
+            if (liderVivo()) log('Automático ligado pelo painel — o motor roda na aba do jogo.', 'success');
+            else log('Automático ligado, mas parado — nenhuma aba do jogo aberta. Abra uma tela do jogo pra o motor assumir.', 'warning');
+            atualizarStatusMotor();
+            return;
+        }
         log('Automático ligado — rodízio por todas as aldeias com composição definida, leva proporcional, reserva respeitada.', 'success');
-        iniciarVigia();
-        cicloAuto();
+        if (souLider) { iniciarVigia(); cicloAuto(); }
     }
     function desligarAuto(motivo) {
         const estava = estado.auto;
-        abortarCiclo = true; // se um ciclo estiver no meio, ele para no próximo passo
         estado.auto = false; salvar();
+        runtimePatch(rt => { rt.auto = false; rt.proximaVerificacao = null; });
+        if (MODO_PAINEL) {
+            enviarComando('desligar', { motivo: motivo || null });
+            pintarBotaoAuto();
+            if (estava && motivo) log('Automático desligado: ' + motivo, 'warning');
+            atualizarStatusMotor();
+            return;
+        }
+        abortarCiclo = true; // se um ciclo estiver no meio, ele para no próximo passo
         pararVigia();
         if (timerAuto) { clearTimeout(timerAuto); timerAuto = null; }
         pintarBotaoAuto();
+        atualizarRotuloBotao();
         ui.updateStat('twrec-stat-prox', '—');
         const el = document.getElementById('twrec-prox');
         if (el) el.textContent = '';
@@ -922,6 +1082,196 @@
         if (!btn) return;
         btn.textContent = estado.auto ? 'Parar automático' : 'Ativar automático';
         btn.className = 'twrec-btn ' + (estado.auto ? 'twrec-btn-danger' : 'twrec-btn-primary');
+    }
+
+    // Sinal discreto (decisão aprovada): o próprio botão lançador ganha
+    // "· rodando" quando o automático está ligado E há uma aba líder viva.
+    // Nada de painel novo nem texto extra na tela do jogo.
+    function atualizarRotuloBotao() {
+        const el = document.getElementById('twrec-float-btn');
+        if (!el) return;
+        const txt = (estado.auto && liderVivo()) ? 'Recrutamento · rodando' : 'Recrutamento';
+        if (el.textContent !== txt) el.textContent = txt;
+    }
+
+    // ============================================================
+    // SERVIÇO DE FUNDO (v1.5) — comandos, sincronização e liderança
+    // (espelho do piloto da Construção v1.7, com as chaves do Recrutamento)
+    // ============================================================
+    async function tratarComando(cmd) {
+        const expirado = cmd.expiraEm && Date.now() > cmd.expiraEm;
+        if (cmd.tipo === 'ligar') {
+            if (!estado.auto) { estado.auto = true; salvar(); runtimePatch(rt => { rt.auto = true; }); log('Automático ligado pelo painel.', 'success'); iniciarVigia(); cicloAuto(); }
+            else if (!timerAuto && !cicloRodando) { iniciarVigia(); cicloAuto(); }
+        } else if (cmd.tipo === 'desligar') {
+            if (estado.auto) desligarAuto(cmd.motivo || 'desligado pelo painel');
+            else runtimePatch(rt => { rt.auto = false; rt.proximaVerificacao = null; });
+        } else if (cmd.tipo === 'forcar') {
+            if (expirado) { log('Comando de recrutamento chegou velho demais — ignorado.', 'warning'); return; }
+            if (timerAuto) { clearTimeout(timerAuto); timerAuto = null; }
+            executarForcar();
+        } else if (cmd.tipo === 'config') {
+            carregar(); // painel mexeu na configuração: relê da chave de sempre
+            if (cmd.aldeiaId != null) {
+                // Composição daquela aldeia mudou no editor: se ela estava
+                // completa nesta sessão, volta a ser avaliada no rodízio —
+                // o mesmo efeito que editar tinha quando era um contexto só.
+                completasNaSessao.delete(cmd.aldeiaId);
+                completasNaSessao.delete(String(cmd.aldeiaId));
+                completasNaSessao.delete(Number(cmd.aldeiaId));
+            }
+        }
+    }
+    async function processarComandos() {
+        if (!souLider || processandoComandos) return;
+        const rt = lerRuntime();
+        if (!rt.comandos.length) return;
+        const cmds = rt.comandos;
+        runtimePatch(r => { r.comandos = []; });
+        processandoComandos = true;
+        try { for (const cmd of cmds) { try { await tratarComando(cmd); } catch (e) {} } }
+        finally { processandoComandos = false; }
+    }
+    // O estado salvo é a fonte da verdade do liga/desliga: se o painel (ou
+    // outra guia) mudou estado.auto na chave de configuração, a líder adota.
+    // Caso especial: se a chave SUMIU, foi o Reset do painel — a líder volta
+    // pros padrões em memória em vez de ressalvar a configuração apagada.
+    function sincronizarAutoComStorage() {
+        if (!souLider) return;
+        let bruto = null;
+        try { bruto = localStorage.getItem(STORAGE_KEY); } catch (e) {}
+        if (bruto === null) {
+            const jaPadrao = !estado.auto && !Object.keys(estado.composicoes || {}).length && (estado.recrutadosTotal || 0) === 0;
+            if (!jaPadrao) {
+                estado = estadoInicial();
+                completasNaSessao.clear();
+                pararVigia();
+                if (timerAuto) { clearTimeout(timerAuto); timerAuto = null; }
+                runtimePatch(rt => { rt.auto = false; rt.proximaVerificacao = null; });
+                log('Configurações resetadas pelo painel — voltei pros padrões.', 'warning');
+            }
+            return;
+        }
+        const antes = estado.auto;
+        carregar();
+        if (estado.auto === antes) return;
+        if (estado.auto) { runtimePatch(rt => { rt.auto = true; }); log('Automático ligado — retomando.', 'success'); iniciarVigia(); cicloAuto(); }
+        else desligarAuto('desligado em outra guia');
+    }
+    function retomarPosAssumir() {
+        if (!estado.auto) { runtimePatch(rt => { rt.auto = false; }); return; }
+        runtimePatch(rt => { rt.auto = true; });
+        iniciarVigia();
+        const prox = lerRuntime().proximaVerificacao;
+        if (timerAuto) { clearTimeout(timerAuto); timerAuto = null; }
+        if (prox && prox.em > Date.now() + 1000) {
+            // Relógio salvo ainda no futuro: agenda só o restante.
+            timerAuto = setTimeout(cicloAuto, prox.em - Date.now());
+            log(`Retomando: próxima verificação às ${prox.quando} (${prox.modo}).`);
+        } else {
+            // Vencida (ou inexistente): roda em segundos.
+            const em = Date.now() + 2000;
+            runtimePatch(rt => { rt.proximaVerificacao = { em, quando: new Date(em).toLocaleTimeString('pt-BR'), modo: 'retomada' }; });
+            timerAuto = setTimeout(cicloAuto, 2000);
+        }
+    }
+    function tentarAssumir() {
+        const atual = lerLider();
+        if (atual && atual.aba !== TAB_ID && liderVivo(atual)) { souLider = false; return false; }
+        const jaEraMeu = !!(atual && atual.aba === TAB_ID);
+        escreverLider(jaEraMeu ? atual.desde : Date.now());
+        if (!souLider) {
+            souLider = true;
+            log('Motor assumido por esta aba');
+            if (window.__twlabOrigemRecrutamento === 'cache') log('Aviso: não consegui buscar a versão nova na Cloudflare — rodando da cópia local guardada (pode não ser a mais nova).', 'warning');
+            else if (window.__twlabOrigemRecrutamento === 'cloudflare') log('Versão carregada da Cloudflare (fonte principal).');
+            retomarPosAssumir();
+        }
+        return true;
+    }
+    function batimentoLider() {
+        if (souLider) {
+            const atual = lerLider();
+            if (!atual || atual.aba !== TAB_ID) {
+                // Outra aba assumiu (esta ficou congelada além da expiração):
+                // desce em silêncio e para tudo que é de líder.
+                souLider = false;
+                pararVigia();
+                if (timerAuto) { clearTimeout(timerAuto); timerAuto = null; }
+                return;
+            }
+            escreverLider(atual.desde);
+        } else {
+            tentarAssumir();
+        }
+    }
+    function checarRelogioAoVoltar() {
+        if (!souLider || !estado.auto || cicloRodando) return;
+        const prox = lerRuntime().proximaVerificacao;
+        if (prox && prox.em <= Date.now()) {
+            if (timerAuto) { clearTimeout(timerAuto); timerAuto = null; }
+            cicloAuto();
+        }
+    }
+    function iniciarServico() {
+        if (estado.aldeiaId == null) {
+            const vid = window.game_data?.village?.id || null;
+            if (vid) { estado.aldeiaId = vid; salvar(); }
+        }
+        tentarAssumir();
+        liderTimer = setInterval(batimentoLider, LIDER_BATIMENTO_MS);
+        servicoTimer = setInterval(() => {
+            atualizarRotuloBotao();
+            if (souLider) { processarComandos(); sincronizarAutoComStorage(); }
+        }, 2000);
+        if (typeof window.addEventListener === 'function') {
+            window.addEventListener('storage', (e) => {
+                if (e && (e.key === RUNTIME_KEY || e.key === STORAGE_KEY)) {
+                    if (souLider) { processarComandos(); sincronizarAutoComStorage(); }
+                    atualizarRotuloBotao();
+                }
+            });
+            window.addEventListener('focus', checarRelogioAoVoltar);
+            window.addEventListener('beforeunload', () => {
+                if (souLider) { try { localStorage.removeItem(LIDER_KEY); } catch (e) {} runtimePatch(rt => { rt.lider = null; }); }
+            });
+        }
+        if (typeof document.addEventListener === 'function') document.addEventListener('visibilitychange', () => { if (!document.hidden) checarRelogioAoVoltar(); });
+    }
+
+    // ============================================================
+    // PAINEL (v1.5) — status ao vivo do runtime + espelho do log
+    // ============================================================
+    function atualizarStatusMotor() {
+        if (!MODO_PAINEL) return;
+        const lider = lerLider();
+        const vivo = liderVivo(lider);
+        const rt = lerRuntime();
+        ui.updateStat('twrec-stat-motor', vivo ? `Rodando — ${lider.tela}` : 'Parado — nenhuma aba do jogo aberta');
+        const prox = rt.proximaVerificacao;
+        ui.updateStat('twrec-stat-prox', (vivo && prox) ? prox.quando : '—');
+        const proxEl = document.getElementById('twrec-prox');
+        if (proxEl) proxEl.textContent = (vivo && prox) ? `Próxima verificação: ${prox.quando} (${prox.modo}) — na aba do jogo` : (vivo ? '' : 'Motor parado: nenhuma aba do jogo aberta.');
+    }
+    function espelharLogRuntime() {
+        const rt = lerRuntime();
+        for (const entrada of rt.log) {
+            if (entrada.seq > ultimoSeqLogExibido) { ui.log(entrada.msg, entrada.tipo); ultimoSeqLogExibido = entrada.seq; }
+        }
+    }
+    function iniciarRefreshPainel() {
+        if (painelTimer) return;
+        painelTimer = setInterval(() => {
+            const antes = estado.auto;
+            carregar();
+            if (estado.auto !== antes) pintarBotaoAuto();
+            if (painel) renderStatsGerais();
+            atualizarStatusMotor();
+            espelharLogRuntime();
+        }, 2000);
+        if (typeof window.addEventListener === 'function') window.addEventListener('storage', (e) => {
+            if (e && (e.key === RUNTIME_KEY || e.key === LIDER_KEY)) { atualizarStatusMotor(); espelharLogRuntime(); }
+        });
     }
 
     // ============================================================
@@ -959,6 +1309,7 @@
             const vid = window.game_data?.village?.id || estado.aldeiaId || null;
             window.open(urlPainel(location.href, vid), 'TWLabRecrutamento');
         });
+        atualizarRotuloBotao();
     }
 
     // Modo guia: o dashboard completo, no modo nativo do kit.
@@ -979,20 +1330,20 @@
             { label: 'Verificar a cada', id: 'twrec-cfg-intervalo', type: 'number', value: estado.intervaloSeg, min: 15, max: 600, step: 5, unit: 's (base)' }
         ], (id, val) => {
             if (id === 'twrec-cfg-aldeia') {
-                estado.aldeiaId = parseInt(val) || null; salvar();
+                estado.aldeiaId = parseInt(val) || null; salvar(); enviarComando('config');
                 log('Foco trocado — é a aldeia mostrada no detalhe e editada em "Composição" (o rodízio cobre todas). Lendo os dados dela...');
                 if (estado.editorAberto) renderEditor();
                 atualizar();
             } else if (id === 'twrec-cfg-reserva') {
-                estado.reservaPct = Math.max(0, Math.min(95, Math.round(val) || 0)); salvar();
+                estado.reservaPct = Math.max(0, Math.min(95, Math.round(val) || 0)); salvar(); enviarComando('config');
                 log(`Reserva ajustada pra ${estado.reservaPct}% do armazém (por recurso).`);
                 render();
             } else if (id === 'twrec-cfg-folga') {
-                estado.folgaPop = Math.max(0, Math.round(val) || 0); salvar();
+                estado.folgaPop = Math.max(0, Math.round(val) || 0); salvar(); enviarComando('config');
                 log(`Folga de população: ${fmtNum(estado.folgaPop)}.`);
                 render();
             } else if (id === 'twrec-cfg-intervalo') {
-                estado.intervaloSeg = Math.max(15, Math.min(600, Math.round(val) || 60)); salvar();
+                estado.intervaloSeg = Math.max(15, Math.min(600, Math.round(val) || 60)); salvar(); enviarComando('config');
             }
         });
 
@@ -1000,6 +1351,7 @@
             { title: 'Aldeias no rodízio', items: [{ icon: '', id: 'twrec-stat-aldeias' }] },
             { title: 'Progresso geral (média)', items: [{ icon: '', id: 'twrec-stat-prog' }] },
             { title: 'Recrutados (sessão / total)', items: [{ icon: '', id: 'twrec-stat-sessao' }, { icon: '/', id: 'twrec-stat-total' }] },
+            { title: 'Motor', items: [{ icon: '', id: 'twrec-stat-motor' }] },
             { title: 'Próxima verificação', items: [{ icon: '', id: 'twrec-stat-prox' }] }
         ]);
 
@@ -1036,13 +1388,13 @@
             if (estado.auto) desligarAuto('parado por você');
             else ligarAuto();
         });
-        document.getElementById('twrec-btn-uma-vez').addEventListener('click', async () => {
-            if (cicloRodando) { log('Já tem um ciclo rodando — aguarde terminar.', 'warning'); return; }
-            cicloRodando = true;
-            ui.btnLoading('twrec-btn-uma-vez', 'Recrutando...');
-            try { await executarRodizio(); } catch (e) { log('Erro no ciclo manual: ' + e.message, 'error'); }
-            cicloRodando = false;
-            ui.btnRestore('twrec-btn-uma-vez', 'Recrutar agora');
+        // "Recrutar agora" (v1.5): no painel, NÃO roda o rodízio aqui — vira
+        // comando 'forcar' (com validade curta) pra aba líder do jogo, que é
+        // quem executa o passe. Sem aba do jogo viva, nem enfileira.
+        document.getElementById('twrec-btn-uma-vez').addEventListener('click', () => {
+            if (!liderVivo()) { log('Nenhuma aba do jogo aberta — o comando de recrutar não foi enviado. Abra uma tela do jogo pra o motor rodar.', 'warning'); return; }
+            enviarComando('forcar', { expiraEm: Date.now() + COMANDO_TTL_MS });
+            log('Comando enviado: recrutar agora (executa a aba do jogo).');
         });
         document.getElementById('twrec-btn-comp').addEventListener('click', () => {
             estado.editorAberto = !estado.editorAberto; salvar();
@@ -1058,6 +1410,7 @@
         });
 
         pintarBotaoAuto();
+        atualizarStatusMotor();
     }
 
     // ============================================================
@@ -1213,7 +1566,8 @@
             comp.preset = k;
             comp.definida = true;               // definir a composição põe a aldeia no rodízio
             completasNaSessao.delete(vid);      // e devolve uma aldeia completa pro rodízio
-            salvar(); renderEditor(); render();
+            salvar(); enviarComando('config', { aldeiaId: vid }); // o serviço faz o mesmo delete na memória dele
+            renderEditor(); render();
             log(`Preset ${PRESETS[k].nome} aplicado na aldeia em foco — ela está no rodízio. Ajuste os números na grade se quiser.`);
         };
         document.getElementById('twrec-preset-ataque')?.addEventListener('click', () => aplicarPreset('ataque'));
@@ -1224,7 +1578,7 @@
             comp.preset = presetQueCasa(comp.alvo);
             comp.definida = true;               // número editado = composição definida (aldeia no rodízio)
             completasNaSessao.delete(vid);      // alvo mudou: se estava completa, volta a ser avaliada
-            salvar();
+            salvar(); enviarComando('config', { aldeiaId: vid }); // o serviço faz o mesmo delete na memória dele
             const lbl = document.getElementById('twrec-preset-nome');
             if (lbl) lbl.textContent = comp.preset === 'personalizado' ? 'Personalizado' : PRESETS[comp.preset].nome;
             render();
@@ -1232,22 +1586,25 @@
     }
 
     // ============================================================
-    // INÍCIO (o carregador: dois modos — ver a seção MODO GUIA)
+    // INÍCIO (o carregador: três modos — ver as seções MODO GUIA e RUNTIME)
     // ============================================================
     carregar();
-    if (!MODO_GUIA) {
-        // Tela normal do jogo: só o botão "Recrutamento" que abre a guia.
-        // Nada de leitura, motor ou painel aqui — o trabalho é todo da guia.
-        // (Se o automático ficou ligado, ele NÃO retoma nesta tela: retoma
-        // quando a guia do painel abrir/recarregar, que é onde o motor roda.)
-        // Exceção (v1.2.1): na guia do Construtor (twbuild=dashboard) o
-        // lançador NÃO entra — lá só mora o dashboard dele.
-        if (!ehGuiaConstrutor()) montarBotaoLancador();
+    if (MODO_INERTE) {
+        // Guia do painel irmão (Construção): nada roda nem aparece aqui —
+        // um dashboard não flutua sobre o outro, e esta guia não é tela do jogo.
+    } else if (MODO_SERVICO) {
+        // Tela normal do jogo (v1.5): botão lançador + SERVIÇO DE FUNDO.
+        // O motor roda aqui (se esta aba vencer a eleição de líder), sem
+        // precisar da guia do painel aberta. Automático salvo como ligado
+        // RETOMA SOZINHO ao assumir a liderança (decisão aprovada).
+        montarBotaoLancador();
+        iniciarServico();
     } else {
-        // Guia do painel: a página por baixo é o game.php padrão (que traz o
-        // game_data, como no dashboard do V12) — o renderApp troca o corpo
-        // dela pelo dashboard e o motor roda aqui dentro. Mantenha a guia
-        // aberta: fechou a guia, parou o motor.
+        // Guia do painel (v1.5): só JANELA E CONTROLE. O renderApp troca o
+        // corpo da página pelo dashboard, que lê o runtime ao vivo, mostra o
+        // log do serviço e manda comandos — mas NUNCA lidera nem roda ciclo.
+        // As leituras daqui (carregarTodas/atualizar) são só pra EXIBIÇÃO das
+        // tabelas. Fechar esta guia não para mais nada.
         (async () => {
             aldeias = await minhasAldeias();
             const focoUrl = new URLSearchParams(location.search).get('village');
@@ -1256,13 +1613,16 @@
             await carregarCustos();
             montarDashboard();
             if (estado.editorAberto) renderEditor();
+            espelharLogRuntime(); // repõe o histórico do serviço antes das mensagens desta guia
+            iniciarRefreshPainel();
             await carregarTodas();
             if (!dadosAldeia) await atualizar('silencioso');
             if (!CUSTOS) log('Não consegui ler os custos oficiais do mundo — o recrutamento fica parado até conseguir.', 'error');
-            log('Painel pronto (guia própria). O rodízio cobre todas as aldeias com composição definida — defina a de cada uma pelo foco + "Composição" e ative o automático (ou use "Recrutar agora"). Mantenha esta guia aberta: é aqui que o motor roda.');
+            log('Painel pronto (guia própria) — aqui é só janela e controle: quem roda o motor é uma aba normal do jogo. Pode fechar esta guia que o motor continua. O rodízio cobre todas as aldeias com composição definida.');
             if (window.__twlabOrigemRecrutamento === 'cache') log('Aviso: não consegui buscar a versão nova na Cloudflare — rodando da cópia local guardada (pode não ser a mais nova).', 'warning');
             else if (window.__twlabOrigemRecrutamento === 'cloudflare') log('Versão carregada da Cloudflare (fonte principal).');
-            if (estado.auto) { estado.auto = false; ligarAuto(); } // retoma com um ciclo fresco
+            atualizarStatusMotor();
+            if (estado.auto && !liderVivo()) log('Automático está ligado, mas parado — nenhuma aba do jogo aberta.', 'warning');
         })();
     }
 })();
