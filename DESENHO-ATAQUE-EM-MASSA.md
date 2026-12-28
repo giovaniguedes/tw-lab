@@ -182,3 +182,10 @@ e a aba que assumiu o motor **honrou o horário guardado** em vez de rodar
 um ciclo novo. Correção: `retomarPosAssumir()` ignora o horário guardado
 e roda um ciclo em ~2s; o ciclo relê a Praça e reagenda pro retorno se
 ainda faltar tropa. Aguardando o "publica" dele.
+
+**Rótulo honesto — v1.0.4 (28/12):** o "retorno mais cedo" era, na verdade,
+o menor `data-endtime` da Praça, que mistura chegadas ao alvo e retornos
+(provado no comando 404159904: chegada 19:59:38 × retorno real 21:31:25).
+Variável virou `proximoEvento`, modo virou "próxima chegada/retorno" e os
+textos do painel/log acompanham. O comportamento de agendar não muda —
+acordar na chegada e reagendar é correto; errado era o nome.

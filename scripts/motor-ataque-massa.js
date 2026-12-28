@@ -51,7 +51,7 @@
     // ESTADO (por mundo/servidor)
     // ============================================================
     const MUNDO = location.host.split('.')[0];
-    const VERSAO = '1.0.3'; // v1.0.3: ao assumir o motor, roda ciclo novo em vez de honrar o horário guardado (tropa pode ter voltado no meio da espera); v1.0.2: exatamente o configurado, sem completar fake, piso de 5 hab; v1.0.1: botão na 3ª fileira
+    const VERSAO = '1.0.4'; // v1.0.4: rótulo honesto — o horário dos comandos é a PRÓXIMA CHEGADA/RETORNO (o menor data-endtime da Praça mistura chegadas e retornos; não é só retorno); v1.0.3: ao assumir, ciclo novo reavalia; v1.0.2: exatamente o configurado, piso de 5 hab; v1.0.1: botão na 3ª fileira
     const STORAGE_KEY = 'twlab_farm_' + MUNDO;
     const MAPCACHE_KEY = 'twlab_mapcache_farm_' + MUNDO;
     const MAP_TTL_MS = 10 * 60 * 1000; // village.txt: 10 min de cache (o desenho pede TTL razoável)
@@ -552,7 +552,7 @@
 
         // Comandos fora: os [data-endtime] dentro da área de comandos
         // da praça (retornos e chegadas das próprias tropas).
-        let retornoMaisCedo = null, comandosFora = 0;
+        let proximoEvento = null, comandosFora = 0;
         const fins = [];
         doc.querySelectorAll('[data-endtime]').forEach(el => {
             let t = parseInt(el.getAttribute('data-endtime'), 10);
@@ -569,12 +569,12 @@
         if (fins.length) {
             comandosFora = fins.length;
             const futuros = fins.filter(t => t > Date.now());
-            if (futuros.length) retornoMaisCedo = Math.min(...futuros);
+            if (futuros.length) proximoEvento = Math.min(...futuros);
         }
 
         const form = acharFormularioComando(doc);
         return {
-            tropasCasa, retornoMaisCedo, comandosFora,
+            tropasCasa, proximoEvento, comandosFora,
             formAcao: form ? form.getAttribute('action') : null,
             // 'attack' = o botão "Atacar" do formulário entra como campo,
             // do jeito que o navegador o enviaria ao clicar nele.
@@ -855,8 +855,8 @@
             if (calc.erro === 'vazia') { avisosVazia.push(alvo.coord); continue; }
             if (calc.erro === 'fake') { avisosFake.push(`${alvo.coord} (precisa ${calc.minPop} hab, composição tem ${calc.pop})`); continue; }
             if (!cobre(tropasCasa, calc.comp)) {
-                if (ataques === 0) log(`Tropas em casa não cobrem o ataque pra ${alvo.coord} (${resumoComp(calc.comp)}). Esperando retorno de tropas.`, 'warning');
-                return { ataques, semTropas: true, retornoMaisCedo: praca.retornoMaisCedo, proximaElegivelEm: proximaElegivel(alvos) };
+                if (ataques === 0) log(`Tropas em casa não cobrem o ataque pra ${alvo.coord} (${resumoComp(calc.comp)}). Esperando as tropas (próxima chegada/retorno).`, 'warning');
+                return { ataques, semTropas: true, proximoEvento: praca.proximoEvento, proximaElegivelEm: proximaElegivel(alvos) };
             }
             if (!primeiro) await esperar(jitter(intervaloEnvioMs(), 0.2));
             primeiro = false;
@@ -893,15 +893,16 @@
     function agendarAuto(info) {
         if (!estado.auto) return;
         let delay, modo;
-        if (info && info.semTropas && info.retornoMaisCedo) { delay = info.retornoMaisCedo - Date.now() + 4000; modo = 'retorno das tropas'; }
+        if (info && info.semTropas && info.proximoEvento) { delay = info.proximoEvento - Date.now() + 4000; modo = 'próxima chegada/retorno'; }
         else if (info && info.semTropas) { delay = 5 * 60 * 1000; modo = 'sem tropas e nada fora — nova tentativa'; }
         else if (info && info.proximaElegivelEm) { delay = info.proximaElegivelEm - Date.now() + 3000; modo = 'próximo alvo liberado'; }
         else if (info && info.semAlvos) { delay = 10 * 60 * 1000; modo = 'sem alvos no raio'; }
         else { delay = Math.max(60, estado.intervaloSeg) * 1000; modo = 'intervalo base'; }
-        // Teto de 15 min como nos irmãos — EXCETO no retorno das tropas:
-        // aí a verificação é NO retorno mais cedo (desenho, seção 5),
+        // Teto de 15 min como nos irmãos — EXCETO na próxima chegada/retorno:
+        // aí a verificação é NO próximo evento — que pode ser uma
+        // chegada ao alvo, não o retorno pra casa (v1.0.4),
         // mesmo que ele esteja a horas de distância.
-        const teto = (modo === 'retorno das tropas') ? Math.max(delay, 0) : 15 * 60 * 1000;
+        const teto = (modo === 'próxima chegada/retorno') ? Math.max(delay, 0) : 15 * 60 * 1000;
         delay = Math.max(10000, Math.min(delay * (1 + Math.random() * 0.08), teto));
         const em = Date.now() + delay;
         const quando = new Date(em).toLocaleTimeString('pt-BR');
@@ -1408,7 +1409,7 @@
                 resumo.innerHTML = `<b>${d.origem.nome}</b> <span style="opacity:.7">(${d.origem.coord})</span> — ` +
                     `${fmtNum(d.alvos.length)} alvo(s) na lista (${fmtNum(d.alvos.filter(a => !a.est.desativado).length)} ativos) · ` +
                     `modo <b>${estado.modo === 'relatorio' ? 'pelo relatório' : 'fixo'}</b>` +
-                    (d.praca ? `<br><span style="opacity:.75">Em casa: ${porUnidade || 'nenhuma tropa'} · comandos fora: ${fmtNum(d.praca.comandosFora)}${d.praca.retornoMaisCedo ? ` · retorno mais cedo às ${new Date(d.praca.retornoMaisCedo).toLocaleTimeString('pt-BR')}` : ''}</span>` : '');
+                    (d.praca ? `<br><span style="opacity:.75">Em casa: ${porUnidade || 'nenhuma tropa'} · comandos fora: ${fmtNum(d.praca.comandosFora)}${d.praca.proximoEvento ? ` · próxima chegada/retorno às ${new Date(d.praca.proximoEvento).toLocaleTimeString('pt-BR')}` : ''}</span>` : '');
             }
         }
         ui.updateStat('twfarm-stat-sessao', estado.ataquesSessao);
