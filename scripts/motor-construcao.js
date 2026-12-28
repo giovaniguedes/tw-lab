@@ -75,7 +75,7 @@
     // ESTADO (por mundo/servidor)
     // ============================================================
     const MUNDO = location.host.split('.')[0];
-    const VERSAO = '1.7.1'; // v1.7.1: botão dividido com interruptor ON/OFF (v1.7.0: motor separado da interface — ver DESENHO-MOTOR-QUALQUER-ABA.md)
+    const VERSAO = '1.7.2'; // v1.7.2: igreja por mundo + perfil do mundo no log (v1.7.1: botão dividido com interruptor ON/OFF; v1.7.0: motor separado da interface — ver DESENHO-MOTOR-QUALQUER-ABA.md e ESTUDO-MUNDOS-144-146-147.md)
     const STORAGE_KEY = 'twlab_builder_' + MUNDO;
     const SLOTS_FILA = 2; // fila padrão sem premium; o jogo recusa além disso e o painel trata o erro
 
@@ -484,18 +484,107 @@
     }
 
     // Fator de crescimento do tempo de obra por nível — lido da config pública do
-    // próprio mundo (get_building_info); se a leitura falhar, usa 1.2 (padrão do jogo)
+    // próprio mundo (get_building_info); se a leitura falhar, usa 1.2 (padrão do jogo).
+    // A MESMA leitura (v1.7.2) captura o conjunto de edifícios que EXISTE neste
+    // mundo (ids presentes no XML): é dele que saem a lista e a ordem efetivas.
     let FATORES_TEMPO = {};
+    let EDIFICIOS_DO_MUNDO = null; // Set de ids do mundo; null = leitura falhou → lista completa (comportamento antigo)
+    let fatoresCarregados = false;
     async function carregarFatores() {
+        if (fatoresCarregados) return;
+        fatoresCarregados = true;
         try {
             const res = await fetch('/interface.php?func=get_building_info', { credentials: 'same-origin' });
             if (!res.ok) return;
             const doc = new DOMParser().parseFromString(await res.text(), 'text/xml');
+            const ids = new Set();
             doc.querySelectorAll('config > *').forEach(el => {
+                ids.add(el.tagName);
                 const f = el.querySelector('build_time_factor');
                 if (f) FATORES_TEMPO[el.tagName] = parseFloat(f.textContent) || 1.2;
             });
+            if (ids.size) EDIFICIOS_DO_MUNDO = ids;
         } catch (e) { /* segue no padrão */ }
+    }
+
+    // Lista efetiva de edifícios DESTE mundo (v1.7.2): os que o
+    // get_building_info do mundo realmente tem. Sem leitura (falha), vale a
+    // lista completa de sempre.
+    function edificiosEfetivos() {
+        if (!EDIFICIOS_DO_MUNDO) return [...IDS];
+        return IDS.filter(id => EDIFICIOS_DO_MUNDO.has(id));
+    }
+    // Ordem efetiva (v1.7.2): a ordem salva filtrada pelos edifícios do
+    // mundo, SEM reescrever o estado salvo — é função de leitura. A posição
+    // do 'church' expande pra ['church_f', 'church'] (só os que existirem):
+    // em mundo com igreja, a primeira igreja (church_f, alvo padrão 1) passa
+    // a poder ser recomendada; em mundo sem igreja, as duas somem da ordem.
+    function ordemEfetiva() {
+        const efetivos = new Set(edificiosEfetivos());
+        const out = [];
+        const push = id => { if (efetivos.has(id) && !out.includes(id)) out.push(id); };
+        for (const id of estado.ordem) {
+            if (id === 'church' || id === 'church_f') { push('church_f'); push('church'); }
+            else push(id);
+        }
+        for (const id of edificiosEfetivos()) push(id);
+        return out;
+    }
+
+    // ============================================================
+    // PERFIL DO MUNDO (v1.7.2) — get_config lido uma vez por mundo
+    // (ESTUDO-MUNDOS-144-146-147.md, melhoria 2). Cache sem expiração em
+    // `twlab_perfil_<mundo>`: a config do mundo não muda. A linha de log
+    // sai UMA vez, quando o cache nasce; nas cargas seguintes, silêncio.
+    // Falha na leitura = sem perfil, sem erro pro usuário.
+    // ============================================================
+    const PERFIL_KEY = 'twlab_perfil_' + MUNDO;
+    let PERFIL_MUNDO = null;
+    function linhaPerfil(p) {
+        const num = v => v == null ? '—' : String(v);
+        const simNao = v => v == null ? '—' : (v ? 'sim' : 'não');
+        const ativa = v => v == null ? '—' : (v ? 'ativa' : 'inativa');
+        const ativo = v => v == null ? '—' : (v ? 'ativo' : 'inativo');
+        const numero = MUNDO.replace(/\D/g, '') || MUNDO;
+        return `Perfil do mundo ${numero}: velocidade ${num(p.speed)} · unidades ${num(p.unit_speed)} · produção base ${num(p.base_production)} · arqueiros: ${simNao(p.archer)} · igreja: ${ativa(p.church)} · torre de vigia: ${ativa(p.watchtower)} · saque: ${ativo(p.hauls)} · coleta: ${ativa(p.scavenging)}`;
+    }
+    async function carregarPerfilMundo() {
+        if (PERFIL_MUNDO) return PERFIL_MUNDO;
+        try {
+            const salvo = JSON.parse(localStorage.getItem(PERFIL_KEY) || 'null');
+            if (salvo) { PERFIL_MUNDO = salvo; return salvo; } // cache hit: silêncio
+        } catch (e) {}
+        try {
+            const res = await fetch('/interface.php?func=get_config', { credentials: 'same-origin' });
+            if (!res.ok) return null;
+            const doc = new DOMParser().parseFromString(await res.text(), 'text/xml');
+            const raiz = doc.querySelector('config');
+            if (!raiz) return null;
+            const filho = (pai, tag) => { const n = pai ? pai.querySelector(tag) : null; return n ? n.textContent.trim() : null; };
+            const num = tag => { const v = parseFloat(filho(raiz, tag)); return isNaN(v) ? null : v; };
+            const flag = tag => { const v = filho(raiz, tag); return v == null ? null : (v === '1' ? 1 : 0); };
+            const snob = raiz.querySelector('snob');
+            const goldTxt = filho(snob, 'gold');
+            const perfil = {
+                speed: num('speed'), unit_speed: num('unit_speed'), base_production: num('base_production'),
+                archer: flag('archer'), church: flag('church'), watchtower: flag('watchtower'),
+                hauls: flag('hauls'), scavenging: flag('scavenging'),
+                snob_gold: goldTxt == null ? null : (goldTxt === '1' ? 1 : 0)
+            };
+            PERFIL_MUNDO = perfil;
+            try { localStorage.setItem(PERFIL_KEY, JSON.stringify(perfil)); } catch (e) {}
+            log(linhaPerfil(perfil)); // só na primeira busca: o cache acabou de nascer
+            return perfil;
+        } catch (e) { return null; }
+    }
+    // Aviso da estratégia Farmador em mundo sem saque (v1.7.2): a estratégia
+    // nasceu pro Mundo 144 (saque ativo); em mundo com o saque inativo ela
+    // segue como ordem econômica, mas ele merece o aviso — uma vez por
+    // montagem do painel ou troca pra ela, sem repetir em loop.
+    function avisoSaqueFarmador() {
+        if (estado.estrategia === 'farmador' && PERFIL_MUNDO && PERFIL_MUNDO.hauls === 0) {
+            log('A estratégia Farmador foi feita pro saque, mas este mundo está com o saque inativo.', COR.amarelo);
+        }
     }
 
     // Tempo total de obra do nível atual (contando o que está na fila) até o alvo
@@ -521,7 +610,7 @@
                 return { id: 'storage', motivo: 'Guardião: armazém quase cheio — recurso vai começar a se perder' };
             }
         }
-        for (const id of estado.ordem) {
+        for (const id of ordemEfetiva()) {
             const b = buildings[id];
             const av = avaliar(b, rec, ehAldeiaAtual);
             if (av.estado === 'pronto') {
@@ -539,7 +628,7 @@
         }
         // nada pronto: mostra a espera mais curta entre os sem-recursos da ordem
         let melhor = null;
-        for (const id of estado.ordem) {
+        for (const id of ordemEfetiva()) {
             const av = avaliar(buildings[id], rec, ehAldeiaAtual);
             if (av.estado === 'sem_recursos' && av.eta && isFinite(av.eta.segundos)) {
                 if (!melhor || av.eta.segundos < melhor.av.eta.segundos) melhor = { id, av };
@@ -624,10 +713,12 @@
             recBox.innerHTML = `<span style="color:${COR.dim}">Nada pra sugerir agora — tudo no alvo, na fila ou travado por pré-requisito.</span>`;
         }
 
-        // Lista de edifícios na ordem de prioridade
+        // Lista de edifícios na ordem de prioridade — v1.7.2: pela ordem
+        // EFETIVA (edifícios que existem neste mundo); ↑/↓ mexem na ordem
+        // salva por id, via moverEfetivo().
         const lista = document.getElementById('twbuild-lista');
         lista.innerHTML = '';
-        estado.ordem.forEach((id, idx) => {
+        ordemEfetiva().forEach((id) => {
             const b = buildings[id];
             if (!b && !EDIFICIOS[id]) return;
             const av = avaliar(b, rec, recOk);
@@ -645,8 +736,8 @@
                 <div style="display:flex;align-items:center;gap:6px;">
                     <span style="flex:1;font-size:12px;"><b>${EDIFICIOS[id]}</b> <span style="color:${COR.dim}">nv ${nivel} → alvo</span></span>
                     <input type="number" data-alvo="${id}" value="${estado.alvos[id] ?? 30}" min="0" max="30" style="width:44px;background:${COR.bg};border:1px solid ${COR.linha};color:${COR.texto};border-radius:4px;text-align:center;font-size:11px;padding:2px;">
-                    <button data-up="${idx}" title="Subir na prioridade" style="background:${COR.bg};border:1px solid ${COR.linha};color:${COR.dim};border-radius:4px;cursor:pointer;padding:2px 6px;">↑</button>
-                    <button data-down="${idx}" title="Descer na prioridade" style="background:${COR.bg};border:1px solid ${COR.linha};color:${COR.dim};border-radius:4px;cursor:pointer;padding:2px 6px;">↓</button>
+                    <button data-up="${id}" title="Subir na prioridade" style="background:${COR.bg};border:1px solid ${COR.linha};color:${COR.dim};border-radius:4px;cursor:pointer;padding:2px 6px;">↑</button>
+                    <button data-down="${id}" title="Descer na prioridade" style="background:${COR.bg};border:1px solid ${COR.linha};color:${COR.dim};border-radius:4px;cursor:pointer;padding:2px 6px;">↓</button>
                     ${av.estado === 'pronto' && orderCount < SLOTS_FILA ? `<button data-build="${id}" style="background:${COR.acento};color:#000;border:none;border-radius:5px;padding:3px 9px;font-weight:bold;cursor:pointer;font-size:11px;">Construir</button>` : ''}
                 </div>
                 <div style="font-size:10px;color:${COR.dim}">${custo}</div>
@@ -660,14 +751,25 @@
             estado.alvos[inp.dataset.alvo] = Math.max(0, Math.min(30, parseInt(inp.value) || 0));
             salvar(); enviarComando('config'); render();
         }));
-        painel.querySelectorAll('[data-up]').forEach(btn => btn.addEventListener('click', () => mover(parseInt(btn.dataset.up), -1)));
-        painel.querySelectorAll('[data-down]').forEach(btn => btn.addEventListener('click', () => mover(parseInt(btn.dataset.down), 1)));
+        painel.querySelectorAll('[data-up]').forEach(btn => btn.addEventListener('click', () => moverEfetivo(btn.dataset.up, -1)));
+        painel.querySelectorAll('[data-down]').forEach(btn => btn.addEventListener('click', () => moverEfetivo(btn.dataset.down, 1)));
     }
 
-    function mover(idx, dir) {
-        const j = idx + dir;
-        if (j < 0 || j >= estado.ordem.length) return;
-        [estado.ordem[idx], estado.ordem[j]] = [estado.ordem[j], estado.ordem[idx]];
+    // ↑/↓ da lista (v1.7.2): a lista mostra a ordem EFETIVA, mas quem se
+    // move é a ordem SALVA. church_f e church dividem o mesmo slot salvo
+    // ('church'): mover um contra o outro não faz nada; mover contra um
+    // vizinho de outro slot troca os dois slots na ordem salva.
+    function moverEfetivo(id, dir) {
+        const ef = ordemEfetiva();
+        const i = ef.indexOf(id);
+        const j = i + dir;
+        if (i < 0 || j < 0 || j >= ef.length) return;
+        const slot = x => (x === 'church' || x === 'church_f') ? 'church' : x;
+        const sa = slot(ef[i]), sb = slot(ef[j]);
+        if (sa === sb) return;
+        const ia = estado.ordem.indexOf(sa), ib = estado.ordem.indexOf(sb);
+        if (ia < 0 || ib < 0) return;
+        [estado.ordem[ia], estado.ordem[ib]] = [estado.ordem[ib], estado.ordem[ia]];
         salvar(); enviarComando('config'); render();
     }
 
@@ -944,6 +1046,8 @@
             const vid = window.game_data?.village?.id || null;
             if (vid) { estado.aldeiaId = vid; salvar(); }
         }
+        carregarFatores(); // v1.7.2: conjunto de edifícios do mundo (ordem/lista efetivas)
+        carregarPerfilMundo(); // v1.7.2: perfil do mundo (loga uma vez, quando o cache nasce)
         tentarAssumir();
         liderTimer = setInterval(batimentoLider, LIDER_BATIMENTO_MS);
         servicoTimer = setInterval(() => {
@@ -1102,6 +1206,7 @@
                 Object.assign(estado.alvos, est.alvos || {});
                 salvar(); enviarComando('config'); render();
                 log(`Estratégia aplicada: ${est.nome}`);
+                avisoSaqueFarmador(); // v1.7.2: trocar pro Farmador em mundo sem saque avisa uma vez
             } else if (id === 'twbuild-cfg-intervalo') {
                 estado.intervaloSeg = Math.max(15, Math.min(600, Math.round(val) || 30)); salvar(); enviarComando('config');
             }
@@ -1169,6 +1274,8 @@
             await carregarFatores();
             montarDashboard();
             espelharLogRuntime(); // repõe o histórico do serviço antes das mensagens desta guia
+            await carregarPerfilMundo(); // v1.7.2: perfil do mundo (loga uma vez, quando o cache nasce)
+            avisoSaqueFarmador(); // v1.7.2: dashboard montado com Farmador em mundo sem saque avisa uma vez
             iniciarRefreshPainel();
             await atualizar();
             log('Painel pronto (guia própria) — aqui é só janela e controle: quem roda o motor é uma aba normal do jogo. Pode fechar esta guia que o motor continua.');

@@ -60,7 +60,7 @@
     // ESTADO (por mundo/servidor)
     // ============================================================
     const MUNDO = location.host.split('.')[0];
-    const VERSAO = '1.5.1'; // v1.5.1: botão dividido com interruptor ON/OFF (v1.5.0: motor separado da interface — ver DESENHO-MOTOR-QUALQUER-ABA.md)
+    const VERSAO = '1.5.2'; // v1.5.2: perfil do mundo no log (v1.5.1: botão dividido com interruptor ON/OFF; v1.5.0: motor separado da interface — ver DESENHO-MOTOR-QUALQUER-ABA.md e ESTUDO-MUNDOS-144-146-147.md)
     const STORAGE_KEY = 'twlab_recruit_' + MUNDO;
 
     function estadoInicial() {
@@ -346,6 +346,54 @@
     function unidadesDoMundo() {
         if (!CUSTOS) return Object.keys(UNIDADES);
         return Object.keys(UNIDADES).filter(u => CUSTOS[u]);
+    }
+
+    // ============================================================
+    // PERFIL DO MUNDO (v1.5.2) — get_config lido uma vez por mundo
+    // (ESTUDO-MUNDOS-144-146-147.md, melhoria 2). Cache sem expiração em
+    // `twlab_perfil_<mundo>`: a config do mundo não muda. A linha de log
+    // sai UMA vez, quando o cache nasce; nas cargas seguintes, silêncio.
+    // Falha na leitura = sem perfil, sem erro pro usuário.
+    // (O Recrutamento não tem estratégias: aqui é só a linha de perfil.)
+    // ============================================================
+    const PERFIL_KEY = 'twlab_perfil_' + MUNDO;
+    let PERFIL_MUNDO = null;
+    function linhaPerfil(p) {
+        const num = v => v == null ? '—' : String(v);
+        const simNao = v => v == null ? '—' : (v ? 'sim' : 'não');
+        const ativa = v => v == null ? '—' : (v ? 'ativa' : 'inativa');
+        const ativo = v => v == null ? '—' : (v ? 'ativo' : 'inativo');
+        const numero = MUNDO.replace(/\D/g, '') || MUNDO;
+        return `Perfil do mundo ${numero}: velocidade ${num(p.speed)} · unidades ${num(p.unit_speed)} · produção base ${num(p.base_production)} · arqueiros: ${simNao(p.archer)} · igreja: ${ativa(p.church)} · torre de vigia: ${ativa(p.watchtower)} · saque: ${ativo(p.hauls)} · coleta: ${ativa(p.scavenging)}`;
+    }
+    async function carregarPerfilMundo() {
+        if (PERFIL_MUNDO) return PERFIL_MUNDO;
+        try {
+            const salvo = JSON.parse(localStorage.getItem(PERFIL_KEY) || 'null');
+            if (salvo) { PERFIL_MUNDO = salvo; return salvo; } // cache hit: silêncio
+        } catch (e) {}
+        try {
+            const res = await fetch('/interface.php?func=get_config', { credentials: 'same-origin' });
+            if (!res.ok) return null;
+            const doc = new DOMParser().parseFromString(await res.text(), 'text/xml');
+            const raiz = doc.querySelector('config');
+            if (!raiz) return null;
+            const filho = (pai, tag) => { const n = pai ? pai.querySelector(tag) : null; return n ? n.textContent.trim() : null; };
+            const num = tag => { const v = parseFloat(filho(raiz, tag)); return isNaN(v) ? null : v; };
+            const flag = tag => { const v = filho(raiz, tag); return v == null ? null : (v === '1' ? 1 : 0); };
+            const snob = raiz.querySelector('snob');
+            const goldTxt = filho(snob, 'gold');
+            const perfil = {
+                speed: num('speed'), unit_speed: num('unit_speed'), base_production: num('base_production'),
+                archer: flag('archer'), church: flag('church'), watchtower: flag('watchtower'),
+                hauls: flag('hauls'), scavenging: flag('scavenging'),
+                snob_gold: goldTxt == null ? null : (goldTxt === '1' ? 1 : 0)
+            };
+            PERFIL_MUNDO = perfil;
+            try { localStorage.setItem(PERFIL_KEY, JSON.stringify(perfil)); } catch (e) {}
+            log(linhaPerfil(perfil)); // só na primeira busca: o cache acabou de nascer
+            return perfil;
+        } catch (e) { return null; }
     }
 
     async function minhasAldeias() {
@@ -1227,6 +1275,7 @@
             const vid = window.game_data?.village?.id || null;
             if (vid) { estado.aldeiaId = vid; salvar(); }
         }
+        carregarPerfilMundo(); // v1.5.2: perfil do mundo (loga uma vez, quando o cache nasce)
         tentarAssumir();
         liderTimer = setInterval(batimentoLider, LIDER_BATIMENTO_MS);
         servicoTimer = setInterval(() => {
@@ -1642,6 +1691,7 @@
             montarDashboard();
             if (estado.editorAberto) renderEditor();
             espelharLogRuntime(); // repõe o histórico do serviço antes das mensagens desta guia
+            await carregarPerfilMundo(); // v1.5.2: perfil do mundo (loga uma vez, quando o cache nasce)
             iniciarRefreshPainel();
             await carregarTodas();
             if (!dadosAldeia) await atualizar('silencioso');
