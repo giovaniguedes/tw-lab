@@ -197,3 +197,15 @@ com próximo evento a mais de 5 min, o motor acorda a cada 5 min
 produção completou o modelo; o evento segue como limite (o que vier
 primeiro). Log anuncia a rechecagem só quando o motivo muda, pra não
 inundar. Aguardando o "publica" dele.
+
+**Anti-repetição — v1.0.6 (28/12, diagnóstico + aprovação dele):** ele
+conferiu na Visão geral ataques repetidos em rajada (2–3× pro mesmo alvo,
+8–28s entre envios). Diagnóstico no código: lista sem duplicatas e laço
+correto num passe — a causa é liderança duplicada (batimento de 5s
+estrangulado pelo Chrome em aba de fundo × expiração de 15s; duas abas
+líderes com cópias próprias do estado se sobrescrevendo). Correções:
+(1) antes de CADA envio, revalida a liderança pelo registro
+compartilhado e relê o estado fresco, trocando o est do alvo e pulando
+se ele ganhou descanso/desativação — quem mandou primeiro carimba;
+(2) expiração do líder 15s → 90s (fechar a aba segue trocando na hora,
+pela remoção da chave no beforeunload). Aguardando o "publica" dele.

@@ -51,7 +51,7 @@
     // ESTADO (por mundo/servidor)
     // ============================================================
     const MUNDO = location.host.split('.')[0];
-    const VERSAO = '1.0.5'; // v1.0.5: durante a espera por tropas, recheca a cada 5 min (tropa produzida no meio da espera entra no farm sem esperar o evento); v1.0.4: rótulo próxima chegada/retorno; v1.0.3: ao assumir, ciclo novo reavalia; v1.0.2: exatamente o configurado, piso de 5 hab; v1.0.1: botão na 3ª fileira
+    const VERSAO = '1.0.6'; // v1.0.6: anti-repetição — revalida liderança e o descanso do alvo (estado fresco) antes de CADA envio + expiração do líder 15s→90s (aba em 2º plano não é mais dada como morta); v1.0.5: rechecagem de 5 min na espera; v1.0.4: rótulo chegada/retorno; v1.0.3: ao assumir, ciclo novo; v1.0.2: exatamente o configurado, piso de 5 hab
     const STORAGE_KEY = 'twlab_farm_' + MUNDO;
     const MAPCACHE_KEY = 'twlab_mapcache_farm_' + MUNDO;
     const MAP_TTL_MS = 10 * 60 * 1000; // village.txt: 10 min de cache (o desenho pede TTL razoável)
@@ -148,7 +148,10 @@
     //    verificação, automático, pausado por anti-bot, contadores,
     //    log em anel de ~50 linhas e a fila de comandos do painel).
     //  - LIDER_KEY: {aba, batimento, tela, desde} — batimento a cada
-    //    5s, expira em 15s sem renovar.
+    //    5s, expira em 90s sem renovar (v1.0.6: 15s era pouco — o
+    //    Chrome estrangula o timer da aba em segundo plano e a líder
+    //    parecia morta, gerando liderança duplicada; fechar a aba
+    //    continua trocando na hora, pois ela apaga a chave ao sair).
     // As chaves são próprias do Farm: os três líderes do lab são
     // independentes e podem morar em abas diferentes.
     // ============================================================
@@ -159,7 +162,7 @@
     const LIDER_KEY = 'twlab_lider_farm_' + MUNDO;
     const ABA_SESSION_KEY = 'twlab_aba_farm_id';
     const LIDER_BATIMENTO_MS = 5000;
-    const LIDER_EXPIRA_MS = 15000;
+    const LIDER_EXPIRA_MS = 90000;
     const COMANDO_TTL_MS = 15000; // comando de ação imediata velho demais é ignorado
 
     const TAB_ID = (() => {
@@ -851,6 +854,28 @@
 
         for (const alvo of elegiveis) {
             if (abortarCiclo || !estado.auto) break;
+            // v1.0.6 — revalidação ANTES de cada envio (correção da
+            // repetição em rajada): se outra aba assumiu o motor ou já
+            // atacou este alvo, este passe NÃO manda de novo.
+            // 1) Liderança: o registro compartilhado tem de ser desta
+            //    aba; se outra assumiu, o passe para na hora.
+            // 2) Estado fresco: relê o estado compartilhado e troca o
+            //    est do alvo pelo objeto vivo — se ele ganhou descanso
+            //    (proximaVisita no futuro) ou foi desativado desde o
+            //    início do passe, pula. Quem mandou primeiro carimba;
+            //    as outras instâncias veem o carimbo e pulam.
+            if (MODO_SERVICO) {
+                const lid = lerLider();
+                if (!lid || lid.aba !== TAB_ID) {
+                    log('Outra aba assumiu o motor no meio do passe — interrompendo pra não repetir ataques.', 'warning');
+                    return { ataques, interrompido: true };
+                }
+            }
+            carregar();
+            if (!estado.auto) break; // desligaram no painel no meio do passe (o estado fresco acabou de mostrar)
+            const estFresco = estadoAlvo(alvo.coord);
+            alvo.est = estFresco;
+            if (estFresco.desativado || Date.now() < (estFresco.proximaVisita || 0)) continue;
             const calc = calcularComposicao(alvo);
             if (calc.erro === 'vazia') { avisosVazia.push(alvo.coord); continue; }
             if (calc.erro === 'fake') { avisosFake.push(`${alvo.coord} (precisa ${calc.minPop} hab, composição tem ${calc.pop})`); continue; }
